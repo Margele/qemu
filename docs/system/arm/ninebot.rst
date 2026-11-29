@@ -1,0 +1,292 @@
+Ninebot dashboard boards (``bes2003-tft``, ``gd32-dis``)
+========================================================
+
+These two machines model the boards behind the TFT dashboard of a Ninebot
+scooter well enough to run the original, unmodified firmware in real time:
+
+- ``bes2003-tft``: the dashboard itself, a BES2003 (best2003) SoC with a
+  Cortex-M33 application processor (AP) and two Cortex-A7 cores, running
+  NuttX on both sides.
+- ``gd32-dis``: the GD32F460-class Cortex-M4 board that sits on the vehicle
+  bus next to the dashboard (bus node 0x01) and turns handlebar buttons into
+  key words for it.
+
+This project is not affiliated with Segway-Ninebot or Bestechnic.  **No
+firmware, flash dump or key is included.**  The images must come from a
+device you own.
+
+The models were written against the firmware rather than against
+documentation.  Registers the firmware never touches are not modelled.  An
+access to unknown MMIO is logged once per address and reads as zero.  The
+models have been developed and tested on macOS hosts with TCG
+(``-accel tcg,thread=multi``).
+
+The patches also implement the Event Register for AArch32 A-profile CPUs
+(real ``WFE``/``SEV``/``SEVL``, so idle A7 cores halt instead of spinning).
+They also opt the Cocoa UI out of App Nap so that host timers keep running
+when the window is covered.
+
+``bes2003-tft``
+---------------
+
+Hardware
+~~~~~~~~
+
+- AP: Cortex-M33 in its own CPU cluster, NVIC/SysTick from the armv7m
+  container.
+- A7: two Cortex-A7 SMP cores in a second cluster, GICv2 via
+  ``a15mpcore_priv``.
+- Clock/reset (CMU, AONCMU, PSC) and the analog register file behind ISPI,
+  SP804-like dual timers (32 kHz and 6 MHz, AP and A7 copies) and
+  SP805-style watchdogs that never fire.
+- Two 16 MiB GD25Q128 serial NOR flashes behind the BES NOR controllers,
+  including the address remap used after an update.  PSRAM and UHS PSRAM
+  controllers and PHYs.  PL080-like DMA (DMA0/DMA1).  The TRNG.
+- Four PL011-like UARTs with RX DMA.
+- TRANSQ mailboxes between AP and A7, and between AP and the Wi-Fi
+  subsystem.
+- Bluetooth: the intersystem transport with a minimal built-in HCI
+  controller, or an external one over a chardev.
+- Wi-Fi: a WSM radio behind TRANSQ.  Management and EAPOL frames go to an
+  external station model.  Data frames are bridged to a QEMU netdev.
+- MIPI DSI with a virtual DCS panel, and LCDC scanout to an 854x480
+  graphic console.
+
+Memory map and boot
+~~~~~~~~~~~~~~~~~~~
+
+``flash0`` is mapped at 0x0C000000 (aliases 0x28000000 and 0x2C000000).
+``flash1`` is mapped at 0x0E000000 (aliases 0x2A000000 and 0x2E000000).
+
+The on-chip ROM is not available and is not executed.  Its hand-off is
+modelled instead, so a full OTA update can install and boot:
+
+- On every reset the boot vector is SP 0x201FFF00.  PC is 0x0C0C0011 for the
+  application, or 0x0C040011 for the OTA image when bit 23 of the AON
+  bootmode register (0x38) is set.
+- If the update commit marker ``ZZZZ`` is present at flash offset 0xFC0000,
+  and an AP image header is present at 0x880000, the NOR controller remaps
+  logical 0x40000..0x7FFFFF to physical 0x800000 (the installed bank).
+
+RAM and NOR contents survive a guest reset.
+
+Machine options
+~~~~~~~~~~~~~~~
+
+``flash0=<file>``, ``flash1=<file>``
+  Raw 16 MiB images of the main and the second ("hidden") NOR flash, laid
+  out exactly as on the device.
+
+``persist=on|off``
+  Write the NOR contents back to the image files on every guest reset and
+  when QEMU exits.  Default ``off``.
+
+``pacer=on|off``
+  Default ``on``.  Run a host thread that wakes the main loop at each
+  ``QEMU_CLOCK_VIRTUAL`` deadline.  Without ``ppoll()`` (macOS), QEMU rounds timer deadlines up to
+  a whole millisecond, which delays the guest scheduler tick, panel timing
+  and UART byte pacing.  Guest-visible behaviour is unchanged.
+
+``bt-chardev=<id>``
+  External Bluetooth controller, see below.
+
+``wifi-chardev=<id>``, ``wifi-netdev=<id>``
+  External Wi-Fi station and IP data plane, see below.
+
+``ctl-chardev=<id>``
+  Control and event channel, see below.
+
+Serial ports
+~~~~~~~~~~~~
+
+===========  ==========  ==================================================
+``-serial``  UART base   Use
+===========  ==========  ==================================================
+serial0      0x4000B000  firmware console (boot log)
+serial1      0x4000C000  unused by the firmware we tested
+serial2      0x4000D000  vehicle bus to the VCU (raw bytes, see below)
+serial3      0x40016000  unused by the firmware we tested
+===========  ==========  ==================================================
+
+Vehicle bus frames look like ``5A A5 len src dst cmd index data.. ck16``,
+where ``ck16 = ~sum(len..data)`` in little endian.  The dashboard is node
+0x23 and the VCU is node 0x01.  The AP firmware only starts the A7 cores and
+the UI after a VCU has answered on this port.  Something must therefore
+play the VCU on serial2: the ``gd32-dis`` machine plus a bridge, or a
+script.  Every received byte is delivered at the baud rate the guest
+programmed, measured in virtual time.
+
+Bluetooth (``bt-chardev``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Both directions use the same framing: ``A5, channel, length (LE16)``
+followed by an H4 HCI packet (the packet type byte comes first).  The
+firmware's commands and ACL data go out on this chardev, and anything that
+arrives is delivered to the firmware as controller output.  The peer
+therefore implements the controller, plus any remote devices such as a
+phone or tire pressure sensors.
+
+Without ``bt-chardev``, a minimal built-in controller answers the
+initialisation commands, and ACL traffic is dropped.
+
+Wi-Fi (``wifi-chardev`` / ``wifi-netdev``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The firmware runs an access point.  Management and EAPOL frames it
+transmits go to the external station model on ``wifi-chardev``.  The
+model's answers are delivered to the firmware as WSM receive indications.
+Both directions use ``A6, type, length (LE16), payload``:
+
+- QEMU to model:
+
+  - type 1: ``if_id, queue/link, wsm flags, 0`` followed by the 802.11
+    frame.
+  - type 2: ``'C'``, the WSM id (LE16) and the command payload for every
+    WSM command except TX.  A bare ``'R'`` is sent on a radio reset.
+
+- Model to QEMU:
+
+  - type 1: ``if_id, link_id, encryption (0 or 3), rssi (int8)`` followed by
+    the 802.11 frame.
+  - type 3: link state.  The fields are ``flags`` (bit 0 = station known,
+    bit 1 = link up), ``if_id``, ``link_id``, ``protection`` (bit 0 = strip
+    an 8-byte IV, bit 1 = strip an 8-byte ICV), then the station
+    MAC (6 bytes) and the BSSID (6 bytes).
+
+Once the link is up, data frames are converted to and from Ethernet and
+exchanged with ``wifi-netdev``.  A ``-netdev user`` there acts as the
+phone's IP stack.  In the example below it uses 192.168.1.2, and the
+firmware is 192.168.1.1.  ``hostfwd`` can expose firmware services to the
+host.  Frames coming from the netdev are numbered with CCMP packet numbers
+from 0x100000 up, above the station model's own, so the firmware's replay
+check accepts them.
+
+Control channel (``ctl-chardev``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Newline-terminated text.  The machine emits:
+
+- ``key <qcode> down|up``: a key event from the QEMU window.  The firmware
+  receives its buttons from the vehicle bus, so the peer decides what a key
+  means.
+- ``uart <index> <ibrd> <fbrd>``: the guest programmed a UART baud rate.
+- ``reset <n> ap|ota <bootmode> original|candidate``: a system reset, and
+  the image chosen by the boot model.
+
+It accepts debug commands:
+
+- ``poke <hex addr> <hex u32>``, answered with ``poked ...``.
+- ``peek <hex addr> [words]`` (up to 16 words), answered with
+  ``peek <addr> <words..>``.
+
+Every 5 seconds a status line (PCs, mailbox, Bluetooth, Wi-Fi and IP
+counters) is printed on stderr.
+
+Example
+~~~~~~~
+
+.. code-block:: bash
+
+  $ qemu-system-arm -accel tcg,thread=multi \
+      -M bes2003-tft,flash0=flash0.bin,flash1=flash1.bin,pacer=on,bt-chardev=bt,ctl-chardev=ctl,wifi-chardev=wifi,wifi-netdev=wlan \
+      -chardev socket,id=bt,host=127.0.0.1,port=4603,server=on,wait=on \
+      -chardev socket,id=ctl,host=127.0.0.1,port=4604,server=on,wait=on \
+      -chardev socket,id=wifi,host=127.0.0.1,port=4605,server=on,wait=on \
+      -netdev user,id=wlan,net=192.168.1.0/24,host=192.168.1.2,restrict=off \
+      -serial file:console.log -serial null \
+      -serial tcp:127.0.0.1:4602,server=on,wait=on -serial null
+
+``gd32-dis``
+------------
+
+A GD32F460-class Cortex-M4 running the original application image (build id
+``VCU_..._GD32F460``).  NVIC, SysTick, the FPU and exception handling come
+from the armv7m container.  The other modelled peripherals are RCU, PMU/DAC
+handshakes, EXTI, GPIO (unconnected inputs read high), the USART/UART bank,
+ADC, general timers with timer-driven DMA, DMA0/DMA1, both CAN controllers
+(bxCAN-style mailboxes, filters and RX FIFOs), a GD25Q128 serial NOR, and a
+stationary LSM6DSL-compatible IMU.  The firmware programs SysTick for a
+240 MHz core clock.  The machine runs at wall-clock rate.
+
+Boot
+~~~~
+
+There is no bootloader dump.  The application is placed at 0x08010400 and
+started from its own vector table.  The application verifies its 1 KiB
+package header at 0x08010000, and without it the firmware faults.  Either
+pass the decrypted package (header plus application) with ``-kernel``, or
+pass the application with ``-kernel`` and the header with ``header=``.
+
+Machine options
+~~~~~~~~~~~~~~~
+
+``header=<file>``
+  Package header, or a whole package to take the header from.
+
+``pd2=on|off``
+  Level of the PD2 input (the active-low button).  It can also be changed at
+  run time with ``qom-set``.
+
+``idle-fold=on|off``
+  Default ``on``.  While the firmware's idle task has nothing to do, halt
+  the CPU until the next interrupt instead of spinning.  The firmware image
+  and RAM are untouched.
+
+``pacer=on|off``
+  Default ``on``.  As for ``bes2003-tft``.
+
+``status=on|off``
+  Default ``on``.  Print a status line every 5 seconds on stderr.
+
+Serial ports
+~~~~~~~~~~~~
+
+Every ``-serial`` is optional.  A connected peer must keep reading.
+
+===========  ======  ==========  ===============================================
+``-serial``  UART    Address     Use
+===========  ======  ==========  ===============================================
+serial0      UART4   0x40005000  handlebar bus (19200 baud); the firmware polls
+                                 nodes 0x13/0x14 with the vehicle-bus framing
+serial1      USART5  0x40011400  link to the dashboard (115200 baud); key words
+                                 leave as ``5A A5 02 01 23 03 61 lo hi ck16``
+serial2      CAN0/1              13-byte CAN records, see below
+serial3      --                  control channel, see below
+serial4      USART2  0x40004800  raw bytes (115200 baud, node 0x09/0x08 traffic)
+serial5      UART3   0x40004C00  raw bytes (9600 baud)
+serial6      USART0  0x40011000  raw bytes (9600 baud, half duplex)
+===========  ======  ==========  ===============================================
+
+A CAN record has the same layout in both directions: ``u32le id`` (bit 31 =
+extended id, bit 30 = remote frame, bits 28..0 = id), then ``u8 dlc``
+(bits 3..0 = length, bit 7 = controller), then ``u8 data[8]`` (zero
+padded).
+
+The control channel uses text lines.  It accepts these commands:
+
+- ``gpio <A..K> <pin> <0|1>``
+- ``pd2 <0|1>``
+- ``can <index> <hex id> <hex data> [x]``
+- ``stat``
+- ``ping`` (answered with ``pong``)
+
+It emits these events:
+
+- ``key 0xNNNN``: the firmware sent a key word to the dashboard.
+- ``reset``
+
+Example
+~~~~~~~
+
+.. code-block:: bash
+
+  $ qemu-system-arm -M gd32-dis,header=dis_package.bin -kernel dis_app.bin \
+      -display none -monitor none \
+      -serial tcp:127.0.0.1:7001,server=on,wait=off,nodelay=on \
+      -serial tcp:127.0.0.1:7002,server=on,wait=off,nodelay=on \
+      -serial tcp:127.0.0.1:7003,server=on,wait=off,nodelay=on \
+      -serial tcp:127.0.0.1:7004,server=on,wait=off,nodelay=on
+
+To connect the two machines, a small bridge relays the vehicle bus between
+``gd32-dis`` serial1 and ``bes2003-tft`` serial2, and answers the VCU
+registers the dashboard reads.

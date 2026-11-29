@@ -1,3 +1,35 @@
+=================================================
+QEMU fork: Ninebot dashboard machines (BES2003)
+=================================================
+
+This repository is a fork of QEMU 10.1.2.  The ``bes2003-tft`` branch adds
+two machines that run the original firmware of a Ninebot scooter's TFT
+dashboard in real time:
+
+- ``bes2003-tft``: the dashboard, a BES2003 SoC (Cortex-M33 plus two
+  Cortex-A7) with display, Bluetooth and Wi-Fi.
+- ``gd32-dis``: the GD32F460 (Cortex-M4) board that feeds it handlebar keys
+  over the vehicle bus.
+
+It also implements the AArch32 Event Register (real ``WFE``/``SEV``/``SEVL``)
+and opts the Cocoa UI out of App Nap.
+
+- Documentation: `docs/system/arm/ninebot.rst <docs/system/arm/ninebot.rst>`__
+- Build (tested on macOS)::
+
+    mkdir build && cd build
+    ../configure --target-list=arm-softmmu --disable-docs \
+        --without-default-features --enable-tcg --enable-pixman \
+        --enable-cocoa --enable-vnc --enable-fdt=internal --enable-slirp
+    make && ninja qemu-system-arm   # the second step makes the signed macOS binary
+
+- No firmware, flash dump or key is included.  This project is not affiliated
+  with Segway-Ninebot or Bestechnic.
+- The new files are GPL-2.0-or-later, like QEMU.  This fork is not intended
+  for upstream submission.
+
+The upstream QEMU README follows.
+
 ===========
 QEMU README
 ===========

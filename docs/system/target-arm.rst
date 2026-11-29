@@ -90,6 +90,7 @@ Board-specific documentation
    arm/exynos
    arm/fby35
    arm/musicpal
+   arm/ninebot
    arm/kzm
    arm/nrf
    arm/nuvoton

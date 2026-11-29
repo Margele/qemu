@@ -752,6 +752,10 @@ typedef struct CPUArchState {
     /* Optional fault info across tlb lookup. */
     ARMMMUFaultInfo *tlb_fi;
 
+    /* A-profile Event Register / WFE wait state (SEV, SEVL, WFE). */
+    uint32_t event_reg;
+    uint32_t in_wfe;
+
     /* Fields up to this point are cleared by a CPU reset */
     struct {} end_reset_fields;
 

@@ -469,8 +469,67 @@ void HELPER(wfit)(CPUARMState *env, uint64_t timeout)
 #endif
 }
 
+static void arm_sev_work(CPUState *cs, run_on_cpu_data data)
+{
+    CPUARMState *e = cpu_env(cs);
+    if (cs->halted && e->in_wfe) {
+        /* The event wakes a PE waiting in WFE and is consumed by it. */
+        cs->halted = 0;
+        e->in_wfe = 0;
+    } else {
+        e->event_reg = 1;
+    }
+}
+
+void HELPER(sev)(CPUARMState *env)
+{
+    CPUState *self = env_cpu(env), *cs;
+    /*
+     * Queue and kick under the BQL: a halted vCPU checks its work list and
+     * enters qemu_cond_wait() with the BQL held, so an unlocked kick could
+     * fall between the two and the event would be lost.
+     */
+    BQL_LOCK_GUARD();
+    CPU_FOREACH(cs) {
+        CPUARMState *e = cpu_env(cs);
+        if (arm_feature(e, ARM_FEATURE_M) ||
+            cs->cluster_index != self->cluster_index) {
+            continue;
+        }
+        if (cs == self) {
+            e->event_reg = 1;
+        } else {
+            async_run_on_cpu(cs, arm_sev_work, RUN_ON_CPU_NULL);
+        }
+    }
+}
+
+void HELPER(sevl)(CPUARMState *env)
+{
+    env->event_reg = 1;
+}
+
 void HELPER(wfe)(CPUARMState *env)
 {
+    CPUState *cs = env_cpu(env);
+
+#ifndef CONFIG_USER_ONLY
+    if (!arm_feature(env, ARM_FEATURE_M) && !is_a64(env)) {
+        env->in_wfe = 0;
+        if (env->event_reg) {
+            env->event_reg = 0;
+            return;
+        }
+        if (cpu_has_work(cs)) {
+            return;
+        }
+        env->in_wfe = 1;
+        cs->exception_index = EXCP_HLT;
+        cs->halted = 1;
+        cpu_loop_exit(cs);
+    }
+#endif
+
     /* This is a hint instruction that is semantically different
      * from YIELD even though we currently implement it identically.
      * Don't actually halt the CPU, just yield back to top

@@ -4484,8 +4484,33 @@ static bool trans_YIELD(DisasContext *s, arg_YIELD *a)
     return true;
 }
 
+static bool trans_SEV(DisasContext *s, arg_SEV *a)
+{
+    if (!arm_dc_feature(s, ARM_FEATURE_M)) {
+        gen_helper_sev(tcg_env);
+    }
+    return true;
+}
+
+static bool trans_SEVL(DisasContext *s, arg_SEVL *a)
+{
+    if (!arm_dc_feature(s, ARM_FEATURE_M)) {
+        gen_helper_sevl(tcg_env);
+    }
+    return true;
+}
+
 static bool trans_WFE(DisasContext *s, arg_WFE *a)
 {
+    /*
+     * A-profile: real Event Register semantics (SEV/SEVL implemented),
+     * so WFE may halt the vCPU until an event or interrupt, also in MTTCG.
+     */
+    if (!arm_dc_feature(s, ARM_FEATURE_M)) {
+        gen_update_pc(s, curr_insn_len(s));
+        s->base.is_jmp = DISAS_WFE;
+        return true;
+    }
     /*
      * When running single-threaded TCG code, use the helper to ensure that
      * the next round-robin scheduled vCPU gets a crack.  In MTTCG mode we
@@ -8080,6 +8105,8 @@ static void arm_tr_tb_stop(DisasContextBase *dcbase, CPUState *cpu)
             break;
         case DISAS_WFE:
             gen_helper_wfe(tcg_env);
+            /* With Event Register semantics the helper may return. */
+            tcg_gen_exit_tb(NULL, 0);
             break;
         case DISAS_YIELD:
             gen_helper_yield(tcg_env);

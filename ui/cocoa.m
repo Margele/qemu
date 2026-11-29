@@ -2087,11 +2087,25 @@ static void cocoa_cursor_define(DisplayChangeListener *dcl, QEMUCursor *cursor)
     });
 }
 
+/*
+ * The emulated machine keeps real-time bus timeouts.  App Nap throttles the
+ * process timers as soon as the window is covered or loses focus, which
+ * makes the guest miss them, so opt out for the life of the process.  The
+ * activity token is retained here and never released.
+ */
+static id app_nap_activity;
+
 static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
 {
     NSAutoreleasePool * pool = [[NSAutoreleasePool alloc] init];
 
     COCOA_DEBUG("qemu_cocoa: cocoa_display_init\n");
+
+    /* Opt out of App Nap, see app_nap_activity. */
+    app_nap_activity = [[[NSProcessInfo processInfo]
+        beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep |
+                                  NSActivityLatencyCritical)
+                          reason:@"real-time machine emulation"] retain];
 
     // Pull this console process up to being a fully-fledged graphical
     // app with a menubar and Dock icon

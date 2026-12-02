@@ -203,8 +203,60 @@ static void tb_jmp_cache_clear_page(CPUState *cpu, vaddr page_addr)
  * high), since otherwise we are likely to have a significant amount of
  * conflict misses.
  */
+/*
+ * bes2003: initial and minimum size of the softmmu TLBs of selected vCPUs.
+ * The dynamic TLB only grows on a full flush, and a guest that never does
+ * one (NuttX on the TFT's Cortex-A7) keeps the default 256 entries forever:
+ * far too little for a 1.2 MB framebuffer walked column by column; and every
+ * flush shrinks the TLB to what the last 100 ms used, which at boot is tiny.
+ *   QEMU_TCG_TLB_BITS=12      size and floor (2^bits entries per MMU index)
+ *   QEMU_TCG_TLB_CPUS=0,1     only these vCPU indexes (default: all)
+ * Returns 0 for a vCPU that keeps QEMU's own sizing.
+ */
+static int tlb_bits_lookup(CPUState *cpu);
+
+static int tlb_bits_for(CPUState *cpu)
+{
+    /* bits + 1 per vCPU index, 0 = not looked up yet */
+    static int8_t cache[64];
+    unsigned idx = cpu->cpu_index;
+
+    if (idx >= ARRAY_SIZE(cache)) {
+        return tlb_bits_lookup(cpu);
+    }
+    if (!qatomic_read(&cache[idx])) {
+        qatomic_set(&cache[idx], tlb_bits_lookup(cpu) + 1);
+    }
+    return qatomic_read(&cache[idx]) - 1;
+}
+
+static int tlb_bits_lookup(CPUState *cpu)
+{
+    const char *env = getenv("QEMU_TCG_TLB_BITS");
+    const char *cpus = getenv("QEMU_TCG_TLB_CPUS");
+    int v = env ? atoi(env) : 0;
+
+    if (v < CPU_TLB_DYN_MIN_BITS || v > CPU_TLB_DYN_MAX_BITS) {
+        return 0;
+    }
+    if (cpus && *cpus) {
+        g_auto(GStrv) list = g_strsplit(cpus, ",", -1);
+        bool selected = false;
+
+        for (int i = 0; list[i]; i++) {
+            if (atoi(list[i]) == cpu->cpu_index) {
+                selected = true;
+            }
+        }
+        if (!selected) {
+            return 0;
+        }
+    }
+    return v;
+}
+
 static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
-                                  int64_t now)
+                                  int64_t now, int floor_bits)
 {
     size_t old_size = tlb_n_entries(fast);
     size_t rate;
@@ -237,7 +289,8 @@ static void tlb_mmu_resize_locked(CPUTLBDesc *desc, CPUTLBDescFast *fast,
         if (expected_rate > 70) {
             ceil *= 2;
         }
-        new_size = MAX(ceil, 1 << CPU_TLB_DYN_MIN_BITS);
+        new_size = MAX(ceil,
+                       1 << (floor_bits ? floor_bits : CPU_TLB_DYN_MIN_BITS));
     }
 
     if (new_size == old_size) {
@@ -294,13 +347,14 @@ static void tlb_flush_one_mmuidx_locked(CPUState *cpu, int mmu_idx,
     CPUTLBDesc *desc = &cpu->neg.tlb.d[mmu_idx];
     CPUTLBDescFast *fast = &cpu->neg.tlb.f[mmu_idx];
 
-    tlb_mmu_resize_locked(desc, fast, now);
+    tlb_mmu_resize_locked(desc, fast, now, tlb_bits_for(cpu));
     tlb_mmu_flush_locked(desc, fast);
 }
 
-static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now)
+static void tlb_mmu_init(CPUTLBDesc *desc, CPUTLBDescFast *fast, int64_t now,
+                         int bits)
 {
-    size_t n_entries = 1 << CPU_TLB_DYN_DEFAULT_BITS;
+    size_t n_entries = 1 << (bits ? bits : CPU_TLB_DYN_DEFAULT_BITS);
 
     tlb_window_reset(desc, now, 0);
     desc->n_used_entries = 0;
@@ -331,7 +385,8 @@ void tlb_init(CPUState *cpu)
     cpu->neg.tlb.c.dirty = 0;
 
     for (i = 0; i < NB_MMU_MODES; i++) {
-        tlb_mmu_init(&cpu->neg.tlb.d[i], &cpu->neg.tlb.f[i], now);
+        tlb_mmu_init(&cpu->neg.tlb.d[i], &cpu->neg.tlb.f[i], now,
+                     tlb_bits_for(cpu));
     }
 }
 

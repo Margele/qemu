@@ -371,6 +371,9 @@ typedef struct GdImu {
     uint8_t reg[128];
     bool selected, reading;
     int address;                /* -1: none */
+    bool tilt;                  /* accel override active (e.g. rider sits -> board tilts) */
+    int16_t ax, ay, az;         /* overridden raw accel counts */
+    int16_t gx, gy, gz;         /* overridden raw gyro counts (motion of the sit) */
 } GdImu;
 
 static GdImu g_imu;
@@ -397,9 +400,18 @@ static void imu_sample(GdImu *m)
     uint16_t scale = scales[(m->reg[0x10] >> 2) & 3];
     m->reg[0x1E] = 3;
     memset(&m->reg[0x20], 0, 8);          /* temperature, gyro = 0 */
-    memset(&m->reg[0x28], 0, 4);          /* accel x, y = 0 */
-    m->reg[0x2C] = scale & 0xFF;          /* accel z = +1 g */
-    m->reg[0x2D] = scale >> 8;
+    int16_t ax = 0, ay = 0, az = (int16_t)scale;   /* upright: x,y = 0, z = +1 g */
+    if (m->tilt) {                        /* rider sits: board pitches over */
+        ax = m->ax;
+        ay = m->ay;
+        az = m->az;
+        m->reg[0x22] = m->gx & 0xFF; m->reg[0x23] = (m->gx >> 8) & 0xFF;   /* gyro x */
+        m->reg[0x24] = m->gy & 0xFF; m->reg[0x25] = (m->gy >> 8) & 0xFF;   /* gyro y */
+        m->reg[0x26] = m->gz & 0xFF; m->reg[0x27] = (m->gz >> 8) & 0xFF;   /* gyro z */
+    }
+    m->reg[0x28] = ax & 0xFF; m->reg[0x29] = (ax >> 8) & 0xFF;
+    m->reg[0x2A] = ay & 0xFF; m->reg[0x2B] = (ay >> 8) & 0xFF;
+    m->reg[0x2C] = az & 0xFF; m->reg[0x2D] = (az >> 8) & 0xFF;
 }
 
 static uint8_t imu_exchange(GdImu *m, uint8_t value)
@@ -714,11 +726,32 @@ static uint32_t adc_data(GdAdc *a, uint32_t address)
     return adc_sample(a, off / 0x100);
 }
 
+/*
+ * ADC0..2 share IRQ 18.  The 0115 firmware converts one regular channel at a
+ * time with EOCIE set and blocks until its ISR reads RDATA, so the end of a
+ * software-started conversion must raise the interrupt (STAT.EOC && CTL0.EOCIE).
+ */
+#define GD_ADC_IRQ 18
+
+static void adc_update_irq(GdAdc *a)
+{
+    bool level = false;
+    for (unsigned i = 0; i < 3; i++) {
+        level |= (PV(&a->p, i * 0x100) & 2) && (PV(&a->p, i * 0x100 + 4) & (1u << 5));
+    }
+    qemu_set_irq(gd_irq(GD_ADC_IRQ), level);
+}
+
 static uint32_t adc_rd(GdPage *p, hwaddr a)
 {
     GdAdc *adc = container_of(p, GdAdc, p);
     if (adc_is_data(0x40012000 + a)) {
-        return adc_data(adc, 0x40012000 + a);
+        uint32_t value = adc_data(adc, 0x40012000 + a);
+        if (a < 0x300) {
+            PV(p, a & 0x300) &= ~2u;           /* reading RDATA clears EOC */
+            adc_update_irq(adc);
+        }
+        return value;
     }
     return PV(p, a);
 }
@@ -727,6 +760,9 @@ static void adc_wr(GdPage *p, hwaddr a, uint32_t value)
 {
     GdAdc *adc = container_of(p, GdAdc, p);
     PV(p, a) = value;
+    if (a == 0 || a == 0x100 || a == 0x200 || a == 4 || a == 0x104 || a == 0x204) {
+        adc_update_irq(adc);                    /* STAT flags cleared or EOCIE changed */
+    }
     if (a == 8 || a == 0x108 || a == 0x208) {
         /* Calibration and software-start bits self-clear on completion. */
         PV(p, a) &= ~(12u | (1u << 30) | (1u << 22));
@@ -735,6 +771,7 @@ static void adc_wr(GdPage *p, hwaddr a, uint32_t value)
             adc->started = true;
             PV(p, a - 8) |= 2;
             dma_process();
+            adc_update_irq(adc);
         }
     }
 }
@@ -1704,7 +1741,7 @@ struct GD32DisState {
 
     ARMv7MState armv7m;
     Clock *sysclk, *refclk;
-    MemoryRegion flash, sram, catch_periph, catch_sysmem, catch_exmc;
+    MemoryRegion flash, flash_alias, sram, catch_periph, catch_sysmem, catch_exmc;
 
     /* control / observation chardev */
     CharBackend ctl;
@@ -1715,6 +1752,7 @@ struct GD32DisState {
     uint16_t last_key;
 
     char *header_path;
+    char *nvdata_path;
     bool fw0115;
     bool status;
     bool idle_fold;
@@ -1740,6 +1778,7 @@ static qemu_irq gd_irq(int n)
  *     pd2 <0|1>                            shortcut for "gpio D 2 x"
  *                                          (PD2 is the active-low button)
  *     can <index> <hex id> <hex data> [x]  inject a CAN frame (x = extended)
+ *     adc <channel 0..18> <raw 0..4095>    set an analog input (channel 3 = bus voltage)
  *     stat                                 one status line
  *     ping                                 -> "pong"
  *   machine -> host
@@ -1825,6 +1864,29 @@ static void ctl_command(char *line)
             }
         }
         ctl_printf("ok can accepted=%d\n", a < 2 && can_inject(a, b, data, n, ext, false));
+    } else if (sscanf(line, "adc %u %u", &a, &b) == 2) {
+        /* Analog inputs (raw 12-bit counts): e.g. channel 3 is the main bus
+         * voltage divider, 5 is ACC.  The vehicle mocks set these. */
+        if (a < ARRAY_SIZE(g_adc.inputs) && b < 4096) {
+            g_adc.inputs[a] = b;
+            ctl_printf("ok adc %u=%u\n", a, b);
+        } else {
+            ctl_printf("err adc\n");
+        }
+    } else if (sscanf(line, "imu %d %d %d", (int *)&a, (int *)&b, (int *)&c) >= 3) {
+        /* Override the IMU accel (and optionally gyro) raw counts to simulate the
+         * rider sitting: "imu ax ay az" tilts, "imu ax ay az gx gy gz" also adds a
+         * gyro spike (the motion of sitting); "imu 0 0 0" restores upright. */
+        int gx = 0, gy = 0, gz = 0;
+        sscanf(line, "imu %*d %*d %*d %d %d %d", &gx, &gy, &gz);
+        if (a == 0 && b == 0 && c == 0 && gx == 0 && gy == 0 && gz == 0) {
+            g_imu.tilt = false;
+        } else {
+            g_imu.tilt = true;
+            g_imu.ax = (int16_t)a; g_imu.ay = (int16_t)b; g_imu.az = (int16_t)c;
+            g_imu.gx = (int16_t)gx; g_imu.gy = (int16_t)gy; g_imu.gz = (int16_t)gz;
+        }
+        ctl_printf("ok imu %d %d %d %d %d %d\n", (int)a, (int)b, (int)c, gx, gy, gz);
     } else if (!strcmp(line, "stat")) {
         char buf[512];
         gd_status(buf, sizeof(buf));
@@ -2052,6 +2114,11 @@ static void gd32_dis_init(MachineState *machine)
     /* ---------------- memories (same map as probe_dis) ---------------- */
     memory_region_init_ram(&s->flash, NULL, "gd32.flash", GD_FLASH_SIZE, &error_fatal);
     memory_region_add_subregion(sysmem, GD_FLASH_BASE, &s->flash);
+    /* Boot from main flash (BOOT0 = 0): the chip aliases flash at 0x00000000.  The 0115 firmware
+     * relies on it -- e.g. a CAN 0x210 that arrives before its VCU model is initialised reads
+     * through a NULL block pointer (address 0x2F) and only gets junk, not a bus fault. */
+    memory_region_init_alias(&s->flash_alias, NULL, "gd32.flash-alias", &s->flash, 0, GD_FLASH_SIZE);
+    memory_region_add_subregion(sysmem, 0, &s->flash_alias);
     memory_region_init_ram(&s->sram, NULL, "gd32.sram", GD_SRAM_SIZE, &error_fatal);
     memory_region_add_subregion(sysmem, GD_SRAM_BASE, &s->sram);
     gd32_load_firmware(s, machine->kernel_filename);
@@ -2191,6 +2258,19 @@ static void gd32_dis_init(MachineState *machine)
     /* External devices: blank 16 MiB NOR on SPI3, stationary IMU on SPI2. */
     g_nor.image = g_malloc(GD_NOR_SIZE);
     memset(g_nor.image, 0xFF, GD_NOR_SIZE);
+    if (s->nvdata_path) {
+        /* Factory provisioning: a raw image of the external NOR (from offset 0, the rest stays
+         * erased).  It carries the nvdata partitions the firmware reads at boot -- serial number
+         * and stored registers at 0x205000 -- exactly like a flashed chip; nothing is patched at
+         * run time. */
+        g_autofree gchar *nv = NULL;
+        gsize nvlen;
+        if (!g_file_get_contents(s->nvdata_path, &nv, &nvlen, NULL) || nvlen > GD_NOR_SIZE) {
+            error_report("gd32-dis: nvdata=%s is not a NOR image of at most 16 MiB", s->nvdata_path);
+            exit(1);
+        }
+        memcpy(g_nor.image, nv, nvlen);
+    }
     g_nor.data = g_byte_array_new();
     g_nor.command = -1;
 
@@ -2219,6 +2299,12 @@ static void set_header(Object *o, const char *v, Error **e)
 {
     g_free(GD32_DIS_MACHINE(o)->header_path);
     GD32_DIS_MACHINE(o)->header_path = g_strdup(v);
+}
+static char *get_nvdata(Object *o, Error **e) { return g_strdup(GD32_DIS_MACHINE(o)->nvdata_path); }
+static void set_nvdata(Object *o, const char *v, Error **e)
+{
+    g_free(GD32_DIS_MACHINE(o)->nvdata_path);
+    GD32_DIS_MACHINE(o)->nvdata_path = g_strdup(v);
 }
 static bool get_pd2(Object *o, Error **e) { return g_gpio.input[3] & 4; }
 static void set_pd2(Object *o, bool v, Error **e) { gpio_set_pin(3, 2, v); }
@@ -2252,6 +2338,9 @@ static void gd32_dis_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "header", get_header, set_header);
     object_class_property_set_description(oc, "header",
         "decrypted 'RAW ' package (or its first 1 KiB) providing the header at 0x08010000");
+    object_class_property_add_str(oc, "nvdata", get_nvdata, set_nvdata);
+    object_class_property_set_description(oc, "nvdata",
+        "raw image preloaded into the external SPI NOR (serial number / stored registers)");
     object_class_property_add_bool(oc, "pd2", get_pd2, set_pd2);
     object_class_property_set_description(oc, "pd2", "level of input pin PD2 (active-low button)");
     object_class_property_add_bool(oc, "status", get_status, set_status);

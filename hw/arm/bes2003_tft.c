@@ -295,9 +295,11 @@ static BesRegFile *regfile_range(BesTFTState *s, const char *name, hwaddr base,
 static uint64_t gpio_read_hook(BesRegFile *r, hwaddr off, bool *handled)
 {
     if (off == 0x50) {
-        /* Unconnected inputs are pulled high. */
+        /* Unconnected inputs are pulled high.  GPIO30 (media amplifier enable) is pulled down on
+         * the board: audio_set_pa(1) releases it to an input and checks that it reads 0. */
+        const uint32_t pulled_down = 1u << 30;
         *handled = true;
-        return (r->v[0] & r->v[1]) | (0xFFFFFFFFu & ~r->v[1]);
+        return (r->v[0] & r->v[1]) | (~pulled_down & ~r->v[1]);
     }
     return 0;
 }
@@ -1439,6 +1441,7 @@ typedef struct BesDMA {
     hwaddr base;
     qemu_irq irq;
     uint32_t v[0x400];
+    QEMUTimer *nc_timer;
 } BesDMA;
 
 #define DV(o) d->v[(o) >> 2]
@@ -1450,11 +1453,131 @@ static void dma_update_irq(BesDMA *d)
     qemu_set_irq(d->irq, (DV(4) | DV(12)) != 0);
 }
 
+/* Internal codec + its DMA channels, for audio tests only.
+ * Enabled by BES2003_QA_MIC_INPUT (raw 16 kHz S16 mono, looped) and BES2003_QA_SPEAKER_OUTPUT
+ * (raw samples the AP plays); without them the codec stays unmodelled as before. */
+#define NC_CODEC_BASE 0x40380000u
+#define NC_CODEC_FIFO (NC_CODEC_BASE + 0x1cu)
+#define NC_SAMPLE_NS (SCALE_MS / 16)   /* 16 kHz S16 mono: one halfword per sample */
+#define NC_CHUNK_NS (10 * SCALE_MS)     /* first tick after a channel starts */
+static uint8_t nc_codec_regs[0x1000];
+static FILE *nc_mic_source;
+static FILE *nc_speaker_sink;
+static bool nc_model_enabled;
+
+static bool nc_audio_channel(BesDMA *d, hwaddr b)
+{
+    uint32_t cfg = DV(b + 0x10);
+    uint32_t flow = (cfg >> 11) & 7;
+    return nc_model_enabled && d->base == 0x40120000 &&
+           ((flow == 1 && DV(b + 4) == NC_CODEC_FIFO) ||
+            (flow == 2 && DV(b) == NC_CODEC_FIFO));
+}
+
+static bool nc_read_input(uint8_t *dst, size_t n)
+{
+    size_t used = 0;
+    while (used < n) {
+        size_t got = fread(dst + used, 1, n - used, nc_mic_source);
+        used += got;
+        if (!got) {
+            if (!feof(nc_mic_source) || ftell(nc_mic_source) <= 0) {
+                return false;
+            }
+            rewind(nc_mic_source);
+        }
+    }
+    return true;
+}
+
+static void nc_audio_tick(void *opaque)
+{
+    BesDMA *d = opaque;
+    bool active = false;
+    int64_t period = 0;
+    for (int ch = 0; ch < 8; ++ch) {
+        hwaddr b = 0x100 + ch * 0x20;
+        uint32_t cfg = DV(b + 16);
+        if (!(cfg & 1) || (cfg & (1u << 18)) || !nc_audio_channel(d, b))
+            continue;
+        uint32_t ctl = DV(b + 12);
+        uint32_t count = ctl & 0xfff;
+        uint8_t bytes[4096];
+        if (!count || count > sizeof(bytes)/2 || ((ctl >> 18) & 7) != 1 || ((ctl >> 21) & 7) != 1) {
+            fprintf(stderr, "[nc-codec] unsupported DMA frame count=%u sourceWidth=%u destWidth=%u\n",
+                    count, (ctl >> 18) & 7, (ctl >> 21) & 7);
+            DV(b + 16) &= ~1u;
+            continue;
+        }
+        bool capture = DV(b) == NC_CODEC_FIFO;
+        if (!period || (int64_t)count * NC_SAMPLE_NS < period)
+            period = (int64_t)count * NC_SAMPLE_NS;
+        if (capture) {
+            if (!nc_read_input(bytes, count * 2)) {
+                fprintf(stderr, "[nc-codec] synthetic microphone input unavailable\n");
+                DV(b+16) &= ~1u;
+                continue;
+            }
+            address_space_write(&address_space_memory, DV(b + 4), MEMTXATTRS_UNSPECIFIED,
+                                bytes, count * 2);
+        } else {
+            address_space_read(&address_space_memory, DV(b), MEMTXATTRS_UNSPECIFIED,
+                               bytes, count * 2);
+            if (fwrite(bytes, 1, count * 2, nc_speaker_sink) != count * 2) {
+                fprintf(stderr, "[nc-codec] synthetic speaker sink unavailable\n");
+                DV(b+16) &= ~1u;
+                continue;
+            }
+            fflush(nc_speaker_sink);
+        }
+        uint32_t next = DV(b+8);
+        if (next) {
+            uint32_t desc[4];
+            address_space_read(&address_space_memory, next & ~3u, MEMTXATTRS_UNSPECIFIED,
+                               desc, sizeof(desc));
+            for (int i = 0; i < 4; ++i) DV(b + 4*i) = le32_to_cpu(desc[i]);
+            active = true;
+        } else {
+            DV(b+16) &= ~1u;
+        }
+        if (ctl & (1u << 31)) {
+            DV(0x14) |= 1u << ch;
+            if (cfg & (1u << 15)) DV(4) |= 1u << ch;
+        }
+    }
+    dma_update_irq(d);
+    if (active)
+        timer_mod(d->nc_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + (period ? period : NC_CHUNK_NS));
+}
+
+static void nc_audio_init(BesDMA *d)
+{
+    if (d->base != 0x40120000) return;
+    const char *source = getenv("BES2003_QA_MIC_INPUT");
+    const char *sink = getenv("BES2003_QA_SPEAKER_OUTPUT");
+    if (!source || !sink) return;
+    if (strcmp(source, sink) == 0)
+        error_report("the BES fixture needs separate microphone and speaker files");
+    else {
+        nc_mic_source = fopen(source, "rb");
+        nc_speaker_sink = fopen(sink, "wb");
+        nc_model_enabled = nc_mic_source && nc_speaker_sink;
+    }
+    if (!nc_model_enabled)
+        exit(EXIT_FAILURE);
+    d->nc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nc_audio_tick, d);
+}
+
 static void dma_execute(BesDMA *d, int ch)
 {
     hwaddr b = 0x100 + ch * 0x20;
     uint32_t config = DV(b + 16);
     uint32_t flow = (config >> 11) & 7;
+    if (nc_audio_channel(d, b)) {
+        if (!timer_pending(d->nc_timer))
+            timer_mod(d->nc_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NC_CHUNK_NS);
+        return;
+    }
     if (flow == 2 || flow == 6) {
         return; /* peripheral RX: not yet modelled */
     }
@@ -1567,6 +1690,7 @@ static BesDMA *dma_new(hwaddr base, qemu_irq irq)
     bes_on_reset(dma_reset, d);
     d->base = base;
     d->irq = irq;
+    nc_audio_init(d);
     memory_region_init_io(&d->mr, NULL, &dma_ops, d, "bes.dma", 0x1000);
     memory_region_add_subregion(get_system_memory(), base, &d->mr);
     return d;
@@ -3523,12 +3647,23 @@ static void ram_at(BesTFTState *s, MemoryRegion *mr, const char *name,
 /* Catch-all for unknown peripheral space: log once per address, RAZ/WI. */
 static uint64_t catchall_read(void *opaque, hwaddr off, unsigned size)
 {
+    hwaddr addr = 0x40000000 + off;
+    if (nc_model_enabled && addr >= NC_CODEC_BASE && addr <= NC_CODEC_BASE + sizeof(nc_codec_regs) - size) {
+        uint32_t value = 0;
+        memcpy(&value, nc_codec_regs + (addr - NC_CODEC_BASE), size);
+        return value;
+    }
     bes_unknown("catchall", 0x40000000 + off, false, size, 0);
     return 0;
 }
 
 static void catchall_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
 {
+    hwaddr addr = 0x40000000 + off;
+    if (nc_model_enabled && addr >= NC_CODEC_BASE && addr <= NC_CODEC_BASE + sizeof(nc_codec_regs) - size) {
+        memcpy(nc_codec_regs + (addr - NC_CODEC_BASE), &v, size);
+        return;
+    }
     bes_unknown("catchall", 0x40000000 + off, true, size, v);
 }
 

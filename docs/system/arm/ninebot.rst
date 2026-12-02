@@ -26,6 +26,11 @@ The patches also implement the Event Register for AArch32 A-profile CPUs
 They also opt the Cocoa UI out of App Nap so that host timers keep running
 when the window is covered.
 
+Two additions concern speed rather than devices: the ``bespace`` TCG plugin
+holds every core to the instruction rate of the hardware, and two
+environment variables give selected vCPUs larger softmmu TLBs.  See
+`Emulation speed`_.
+
 ``bes2003-tft``
 ---------------
 
@@ -39,6 +44,10 @@ Hardware
 - Clock/reset (CMU, AONCMU, PSC) and the analog register file behind ISPI,
   SP804-like dual timers (32 kHz and 6 MHz, AP and A7 copies) and
   SP805-style watchdogs that never fire.
+- The PMU GPADC behind ISPI: a conversion completes after 1 ms with a fixed
+  mid-scale reading on every enabled channel and raises AP interrupt 60.
+- GPIO: unconnected inputs read high, except GPIO30 (media amplifier
+  enable), which the board pulls down.
 - Two 16 MiB GD25Q128 serial NOR flashes behind the BES NOR controllers,
   including the address remap used after an update.  PSRAM and UHS PSRAM
   controllers and PHYs.  PL080-like DMA (DMA0/DMA1).  The TRNG.
@@ -50,7 +59,9 @@ Hardware
 - Wi-Fi: a WSM radio behind TRANSQ.  Management and EAPOL frames go to an
   external station model.  Data frames are bridged to a QEMU netdev.
 - MIPI DSI with a virtual DCS panel, and LCDC scanout to an 854x480
-  graphic console.
+  graphic console.  The panel refreshes at the rate the firmware programs
+  (pixel clock divider and frame totals): 43 Hz with the firmware we
+  tested.
 
 Memory map and boot
 ~~~~~~~~~~~~~~~~~~~
@@ -182,6 +193,17 @@ It accepts debug commands:
 Every 5 seconds a status line (PCs, mailbox, Bluetooth, Wi-Fi and IP
 counters) is printed on stderr.
 
+Audio fixture
+~~~~~~~~~~~~~
+
+The internal codec is not modelled.  For audio tests, the environment
+variables ``BES2003_QA_MIC_INPUT`` and ``BES2003_QA_SPEAKER_OUTPUT`` (two
+different files, both set) enable a plain register file at the codec's
+address (0x40380000) and serve the DMA0 channels that read or write its
+FIFO at 16 kHz.  The microphone file (raw S16 mono) is played to the
+firmware in a loop, and the samples the AP plays are written to the
+speaker file.  QEMU exits at start-up if a file cannot be opened.
+
 Example
 ~~~~~~~
 
@@ -204,9 +226,11 @@ A GD32F460-class Cortex-M4 running the original application image (build id
 from the armv7m container.  The other modelled peripherals are RCU, PMU/DAC
 handshakes, EXTI, GPIO (unconnected inputs read high), the USART/UART bank,
 ADC, general timers with timer-driven DMA, DMA0/DMA1, both CAN controllers
-(bxCAN-style mailboxes, filters and RX FIFOs), a GD25Q128 serial NOR, and a
-stationary LSM6DSL-compatible IMU.  The firmware programs SysTick for a
-240 MHz core clock.  The machine runs at wall-clock rate.
+(bxCAN-style mailboxes, filters and RX FIFOs), a GD25Q128 serial NOR, and an
+LSM6DSL-compatible IMU (stationary unless overridden on the control
+channel).  Main flash is also mapped at address 0, as with BOOT0 = 0.  The
+firmware programs SysTick for a 240 MHz core clock.  The machine runs at
+wall-clock rate.
 
 Boot
 ~~~~
@@ -222,6 +246,11 @@ Machine options
 
 ``header=<file>``
   Package header, or a whole package to take the header from.
+
+``nvdata=<file>``
+  Raw image preloaded into the external serial NOR from offset 0 (at most
+  16 MiB; the rest stays erased).  The firmware keeps its serial number
+  and stored registers there.
 
 ``pd2=on|off``
   Level of the PD2 input (the active-low button).  It can also be changed at
@@ -267,6 +296,11 @@ The control channel uses text lines.  It accepts these commands:
 - ``gpio <A..K> <pin> <0|1>``
 - ``pd2 <0|1>``
 - ``can <index> <hex id> <hex data> [x]``
+- ``adc <channel> <raw>``: set an analog input (channel 0..18, 12-bit
+  counts)
+- ``imu <ax> <ay> <az> [<gx> <gy> <gz>]``: override the IMU's raw
+  accelerometer and gyroscope counts; ``imu 0 0 0`` restores the
+  stationary reading
 - ``stat``
 - ``ping`` (answered with ``pong``)
 
@@ -290,3 +324,92 @@ Example
 To connect the two machines, a small bridge relays the vehicle bus between
 ``gd32-dis`` serial1 and ``bes2003-tft`` serial2, and answers the VCU
 registers the dashboard reads.
+
+Emulation speed
+---------------
+
+Virtual time follows host time in both machines, so firmware timers run in
+real time.  How much code a core gets through in that time is a different
+matter: TCG runs a tight loop many times faster than the chip, and heavy
+code slower.
+
+``bespace`` plugin
+~~~~~~~~~~~~~~~~~~
+
+``contrib/plugins/bespace.c`` is built when QEMU is configured with
+``--enable-plugins``.  It counts the guest instructions of every vCPU,
+holds each core to a given rate (a token bucket checked every 1024
+instructions; a core that ran ahead waits in its own thread) and writes a
+JSON report every 500 ms with the load and the achieved speed of each
+core.  Arguments:
+
+``cpuN=<name>:<instructions per second>``
+  Hardware rate of vCPU index N.  In ``bes2003-tft``, index 0 and 1 are the
+  Cortex-A7 cores and index 2 is the AP.
+
+``cap=on|off``
+  Hold the cores to their rates.  Default ``on``; ``off`` only measures.
+
+``idle=<start>-<end>[:<start>-<end>...]``
+  Guest code that only runs when the core is idle (firmware that polls
+  instead of executing ``WFI``).  Time spent there counts as idle.
+
+``out=<path>``
+  The JSON report, rewritten every 500 ms.
+
+``profile=on|off``
+  Also write ``<out>.prof``, an instruction-weighted PC profile
+  (``core pc count`` lines, cumulative since start).
+
+``smp=<i>+<j>[+...]``
+  vCPU indexes that run one SMP guest, see below.
+
+``sevwindow=<instructions>``
+  Length of the window described below.  Default 64; 0 turns it off.
+
+.. code-block:: bash
+
+  $ qemu-system-arm -accel tcg,thread=multi -M bes2003-tft,... \
+      -plugin contrib/plugins/libbespace.dylib,cpu0=a7-0:<rate>,cpu1=a7-1:<rate>,cpu2=ap:<rate>,smp=0+1,out=speed.json
+
+SMP guests
+~~~~~~~~~~
+
+Two hardware cores advance together.  Two vCPU threads do not: one can
+stand still for a while (parked by the cap, waiting for the BQL, or not
+scheduled by the host) while the other runs on.  NuttX's cross-CPU pause
+handshake (``up_cpu_pause`` / ``up_cpu_paused`` / ``up_cpu_resume``) is not
+safe against that.  The paused core releases ``g_cpu_paused`` and a dozen
+instructions later takes ``g_cpu_resumed``.  If it is held up between the
+two, the requesting core finishes its resume without waiting, and the next
+pause request for the same core deadlocks both cores with interrupts
+masked.  The dashboard firmware runs this handshake for every cross-core
+wake-up.  Without the two measures below it froze in the emulator under
+heavy monitor load.
+
+- ``SEV`` never waits for the BQL (the wake-up of a core that is halted in
+  ``WFE`` is handed to the main loop), and ``WFE`` looks for an event for
+  30 microseconds before it halts the vCPU.
+- With ``smp=``, every core has a window of 64 instructions from the start
+  of each translation block that contains a ``SEV`` (every NuttX
+  ``spin_unlock`` is one).  Inside its window a core is not parked by the
+  cap, and the other cores of the group wait in front of their own ``SEV``
+  block until the window has closed, for 20 ms at most.  In other words,
+  while one core is within 64 instructions of releasing a lock, the other
+  does not release one.
+
+The report counts per core ``sevGraced`` (cap waits put off), ``sevWaits``
+and ``sevWaitMs`` (waits in front of a ``SEV`` block) and ``sevGaveUp``
+(waits that ran into the 20 ms limit).
+
+TLB size
+~~~~~~~~
+
+QEMU's dynamic softmmu TLB grows only on a full flush, and every flush
+sizes it to what the last 100 ms used.  A guest that rarely flushes (NuttX
+on the A7 cores) stays at 256 entries, too few for a framebuffer that is
+walked column by column.  ``QEMU_TCG_TLB_BITS=<n>`` makes 2^n entries per
+MMU index the initial and the minimum size, and
+``QEMU_TCG_TLB_CPUS=<i>,<j>`` limits that to the listed vCPU indexes
+(default: all).  Values outside QEMU's own range for the dynamic TLB are
+ignored.

@@ -11,8 +11,9 @@ dashboard in real time:
 - ``gd32-dis``: the GD32F460 (Cortex-M4) board that feeds it handlebar keys
   over the vehicle bus.
 
-It also implements the AArch32 Event Register (real ``WFE``/``SEV``/``SEVL``)
-and opts the Cocoa UI out of App Nap.
+It also implements the AArch32 Event Register (real ``WFE``/``SEV``/``SEVL``),
+opts the Cocoa UI out of App Nap, and adds ``bespace``, a TCG plugin that
+holds every core to the instruction rate of the hardware.
 
 - Documentation: `docs/system/arm/ninebot.rst <docs/system/arm/ninebot.rst>`__
 - Build (tested on macOS)::
@@ -20,7 +21,8 @@ and opts the Cocoa UI out of App Nap.
     mkdir build && cd build
     ../configure --target-list=arm-softmmu --disable-docs \
         --without-default-features --enable-tcg --enable-pixman \
-        --enable-cocoa --enable-vnc --enable-fdt=internal --enable-slirp
+        --enable-cocoa --enable-vnc --enable-fdt=internal --enable-slirp \
+        --enable-plugins
     make && ninja qemu-system-arm   # the second step makes the signed macOS binary
 
 - No firmware, flash dump or key is included.  This project is not affiliated

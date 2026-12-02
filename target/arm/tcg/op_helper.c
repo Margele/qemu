@@ -18,6 +18,9 @@
  */
 #include "qemu/osdep.h"
 #include "qemu/main-loop.h"
+#include "qemu/timer.h"
+#include "qemu/processor.h"
+#include "exec/translation-block.h"
 #include "cpu.h"
 #include "exec/helper-proto.h"
 #include "exec/target_page.h"
@@ -385,6 +388,8 @@ void HELPER(wfi)(CPUARMState *env, uint32_t insn_len)
     uint32_t excp;
     int target_el = check_wfx_trap(env, false, &excp);
 
+    /* may be left over from a WFE halt that an interrupt ended */
+    qatomic_set(&env->in_wfe, 0);
     if (cpu_has_work(cs)) {
         /* Don't bother to go into our "low power state" if
          * we would just wake up immediately.
@@ -469,44 +474,77 @@ void HELPER(wfit)(CPUARMState *env, uint64_t timeout)
 #endif
 }
 
+/* How long WFE looks for an event before it halts the vCPU (host time). */
+#define WFE_POLL_NS 30000
+
 static void arm_sev_work(CPUState *cs, run_on_cpu_data data)
 {
     CPUARMState *e = cpu_env(cs);
-    if (cs->halted && e->in_wfe) {
+    if (cs->halted && qatomic_read(&e->in_wfe)) {
         /* The event wakes a PE waiting in WFE and is consumed by it. */
         cs->halted = 0;
-        e->in_wfe = 0;
+        qatomic_set(&e->event_reg, 0);
     } else {
-        e->event_reg = 1;
+        qatomic_set(&e->event_reg, 1);
     }
+    /*
+     * Not waiting (any more): an interrupt also ends a WFE halt, and that
+     * leaves the flag set.
+     */
+    qatomic_set(&e->in_wfe, 0);
+}
+
+/* Main loop, BQL held: queue the wake-up for a PE that waits in WFE. */
+static void arm_sev_bh(void *opaque)
+{
+    async_run_on_cpu(opaque, arm_sev_work, RUN_ON_CPU_NULL);
 }
 
 void HELPER(sev)(CPUARMState *env)
 {
     CPUState *self = env_cpu(env), *cs;
     /*
-     * Queue and kick under the BQL: a halted vCPU checks its work list and
-     * enters qemu_cond_wait() with the BQL held, so an unlocked kick could
-     * fall between the two and the event would be lost.
+     * NuttX executes SEV in every spin_unlock(), so this must be cheap: set
+     * the other PEs' event registers without the BQL, and only queue the
+     * wake-up for a PE that is halted (or about to halt) in WFE.  Pairs with
+     * the barrier in HELPER(wfe): either the waiter sees event_reg set and
+     * does not halt, or we see its in_wfe and queue arm_sev_work.
+     *
+     * That queue-and-kick needs the BQL: a halted vCPU checks its work list
+     * and enters qemu_cond_wait() with the BQL held, so an unlocked kick
+     * could fall between the two and the event would be lost.  But this PE
+     * must not wait for the BQL here.  It has just released the guest's
+     * lock, and the waiter may be running again (an interrupt ends its halt
+     * too): while this PE waits for the main loop to give up the BQL, the
+     * other one runs on.  Two hardware cores have no such relative stall,
+     * and NuttX's cross-CPU pause handshake deadlocks on it: the paused core
+     * must take g_cpu_resumed right after it released g_cpu_paused,
+     * otherwise the requester finishes its resume without waiting and its
+     * next pause request finds the core still in the previous one (both A7
+     * cores then spin with interrupts masked).  So the wake-up is handed to
+     * the main loop and this PE carries on.  contrib/plugins/bespace.c has
+     * the other part.
      */
-    BQL_LOCK_GUARD();
     CPU_FOREACH(cs) {
         CPUARMState *e = cpu_env(cs);
         if (arm_feature(e, ARM_FEATURE_M) ||
             cs->cluster_index != self->cluster_index) {
             continue;
         }
+        qatomic_set(&e->event_reg, 1);
         if (cs == self) {
-            e->event_reg = 1;
-        } else {
-            async_run_on_cpu(cs, arm_sev_work, RUN_ON_CPU_NULL);
+            continue;
+        }
+        smp_mb();
+        if (qatomic_read(&e->in_wfe)) {
+            aio_bh_schedule_oneshot(qemu_get_aio_context(), arm_sev_bh, cs);
         }
     }
 }
 
 void HELPER(sevl)(CPUARMState *env)
 {
-    env->event_reg = 1;
+    qatomic_set(&env->event_reg, 1);
 }
 
 void HELPER(wfe)(CPUARMState *env)
@@ -515,15 +553,43 @@ void HELPER(wfe)(CPUARMState *env)
 
 #ifndef CONFIG_USER_ONLY
     if (!arm_feature(env, ARM_FEATURE_M) && !is_a64(env)) {
-        env->in_wfe = 0;
-        if (env->event_reg) {
-            env->event_reg = 0;
+        qatomic_set(&env->in_wfe, 0);
+        if (qatomic_xchg(&env->event_reg, 0)) {
             return;
         }
         if (cpu_has_work(cs)) {
             return;
         }
-        env->in_wfe = 1;
+        /*
+         * Nearly every wait is a spinlock changing hands and is over within
+         * microseconds, a few cycles on hardware.  A halted vCPU needs two
+         * thread wake-ups (main loop, then its own thread) to get going
+         * again, so look at the event register for a moment first.
+         * Returning early is a spurious wake-up, which WFE permits.
+         */
+        if (tcg_cflags_has(cs, CF_PARALLEL)) {
+            int64_t until = get_clock() + WFE_POLL_NS;
+            do {
+                if (qatomic_read(&env->event_reg) &&
+                    qatomic_xchg(&env->event_reg, 0)) {
+                    return;
+                }
+                if (qatomic_read(&cs->exit_request) || cpu_has_work(cs)) {
+                    return;
+                }
+                cpu_relax();
+            } while (get_clock() < until);
+        }
+        /*
+         * Announce the wait, then look for an event once more (pairs with
+         * HELPER(sev)).
+         */
+        qatomic_set(&env->in_wfe, 1);
+        smp_mb();
+        if (qatomic_xchg(&env->event_reg, 0)) {
+            qatomic_set(&env->in_wfe, 0);
+            return;
+        }
         cs->exception_index = EXCP_HLT;
         cs->halted = 1;
         cpu_loop_exit(cs);

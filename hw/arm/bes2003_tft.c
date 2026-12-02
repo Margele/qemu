@@ -326,7 +326,65 @@ typedef struct BesAnalog {
     int padding;
     bool phy;
     GHashTable *values; /* key (cs<<16|addr)+1 -> value+1 */
+    /* PMU GPADC (cs 0 of the non-PHY ISPI): conversion-complete interrupt, AP NVIC 60. */
+    qemu_irq gpadc_irq;
+    QEMUTimer *gpadc_timer;
+    uint64_t gpadc_conversions;
 } BesAnalog;
+
+/*
+ * PMU general-purpose ADC, as driven by hal_gpadc_* (AP 3.0.6.5):
+ *   reg 29 (0x1D)  channel enables, bit i = channel 0..6
+ *   reg 79 (0x4F)  bit 5 = start the enabled channels, bit 4 = start channel 7 (VBAT)
+ *   reg 31 (0x1F)  interrupt enables (the driver's shadow is word_340706FA); 32 = second copy
+ *   reg 81 (0x51)  conversion-done status, bit i; the handler writes back the enabled bits it
+ *                  consumed to clear them
+ *   reg 86+i       channel i result, reg 93 channel 7 result
+ * A start completes 1 ms later with every enabled channel done and raises NVIC 60 until the
+ * enabled status bits are cleared.  Results are a fixed mid-scale reading (0x200): the firmware only uses
+ * these channels for slow board measurements (hardware-version strap, NTC, battery divider).
+ */
+#define GPADC_CHAN_EN   29
+#define GPADC_IRQ_EN    31
+#define GPADC_START     79
+#define GPADC_STATUS    81
+#define GPADC_DATA0     86
+#define GPADC_DATA7     93
+#define GPADC_READING   0x200
+
+static void analog_set(BesAnalog *a, uint32_t cs, uint32_t addr, uint32_t v);
+static uint32_t analog_get(BesAnalog *a, uint32_t cs, uint32_t addr);
+
+static void gpadc_update_irq(BesAnalog *a)
+{
+    if (a->gpadc_irq) {
+        qemu_set_irq(a->gpadc_irq,
+                     (analog_get(a, 0, GPADC_STATUS) & analog_get(a, 0, GPADC_IRQ_EN) & 0x1FFF) != 0);
+    }
+}
+
+static void gpadc_done_cb(void *opaque)
+{
+    BesAnalog *a = opaque;
+    uint32_t start = analog_get(a, 0, GPADC_START);
+    uint32_t status = analog_get(a, 0, GPADC_STATUS);
+    if (start & 0x20) {
+        uint32_t en = analog_get(a, 0, GPADC_CHAN_EN) & 0x7F;
+        for (int i = 0; i < 7; i++) {
+            if (en & (1u << i)) {
+                analog_set(a, 0, GPADC_DATA0 + i, GPADC_READING);
+                status |= 1u << i;
+            }
+        }
+    }
+    if (start & 0x10) {
+        analog_set(a, 0, GPADC_DATA7, GPADC_READING);
+        status |= 0x80;
+    }
+    analog_set(a, 0, GPADC_STATUS, status);
+    a->gpadc_conversions++;
+    gpadc_update_irq(a);
+}
 
 static uint32_t analog_get(BesAnalog *a, uint32_t cs, uint32_t addr)
 {
@@ -363,8 +421,15 @@ static uint32_t analog_xfer(BesAnalog *a, uint32_t value, uint32_t cs_reg)
         analog_reset(a);
     } else if (cs == 0 && addr == 0 && data == 0xCAFE) {
         /* no-op */
+    } else if (a->gpadc_timer && cs == 0 && addr == GPADC_STATUS) {
+        /* the handler writes the bits it consumed: clear them */
+        analog_set(a, cs, addr, analog_get(a, cs, addr) & ~data);
+        gpadc_update_irq(a);
     } else {
         analog_set(a, cs, addr, data);
+        if (a->gpadc_timer && cs == 0 && addr == GPADC_START && (data & 0x30)) {
+            timer_mod(a->gpadc_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
+        }
     }
     if (cs == 3) {
         if (addr == 0x113 && (data & 1)) {
@@ -446,6 +511,10 @@ static void ispi_reset(void *opaque)
     memset(p->rf->v, 0, sizeof(p->rf->v));
     p->rx_head = p->rx_count = 0;
     analog_reset(&p->analog);
+    if (p->analog.gpadc_timer) {
+        timer_del(p->analog.gpadc_timer);
+        gpadc_update_irq(&p->analog);
+    }
 }
 
 static BesISPI *ispi_new(BesTFTState *s, hwaddr base, int padding, bool phy)
@@ -3970,7 +4039,11 @@ static void bes2003_init(MachineState *machine)
     regfile_range(s, "busmatrix1", 0x50307000, 0x44, 0x48);
     s->display = display_new(gic_spi(s, 95), true);
 
-    ispi_new(s, 0x40009000, 2, false);
+    {
+        BesISPI *pmu = ispi_new(s, 0x40009000, 2, false);
+        pmu->analog.gpadc_irq = ap_irq(s, 60);
+        pmu->analog.gpadc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, gpadc_done_cb, &pmu->analog);
+    }
     ispi_new(s, 0x4000A000, 0, true);
 
     /* Timers: 32 kHz system timer and 6 MHz fast timer, AP and A7 copies. */

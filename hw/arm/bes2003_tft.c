@@ -3141,6 +3141,8 @@ struct BesDisplay {
     qemu_irq irq;            /* GIC SPI 95, shared by LCDC and DSI */
     BesDSI dsi;
     QEMUTimer *scan_timer, *video_timer;
+    BesRegFile *aon;         /* AONCMU: MIPI_CLK holds the pixel clock divider */
+    int64_t frame_due;       /* when the video-mode frame in flight completes */
     bool scan_pending;
     QemuConsole *con;
     uint32_t *panel;          /* composed native panel, w*h ARGB */
@@ -3292,6 +3294,24 @@ static const MemoryRegionOps dsi_ops = {
     .impl = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+/*
+ * Panel refresh period.  The panel runs in DSI video mode off the LCDC pixel clock: the firmware
+ * (hal_cmu_dsi_set_pixel_clock) divides 225 MHz -- the 900 MHz DSI PLL / 4 -- by AONCMU MIPI_CLK
+ * [8:4] + 2 and enables it with bits 0 and 2, and a frame is htotal x vtotal pixel clocks
+ * (LCDC 0x114 [11:0] and [27:16], from the panel's porch table).  Stock 3.0.6.5 asks for 20 MHz:
+ * 225 / 11 = 20.45 MHz and 533 x 893 clocks a frame, 43 Hz.  60 Hz until the firmware has set both.
+ */
+static int64_t lcdc_frame_ns(BesDisplay *d)
+{
+    uint32_t total = d->v[0x114 >> 2], ht = total & 0xFFF, vt = (total >> 16) & 0xFFF;
+    uint32_t clk = d->aon ? d->aon->v[0x9C >> 2] : 0;
+
+    if (ht < 64 || vt < 64 || (clk & 5) != 5) {
+        return NANOSECONDS_PER_SECOND / 60;
+    }
+    return (int64_t)ht * vt * (((clk >> 4) & 0x1F) + 2) * 40 / 9;     /* clocks x divider / 225 MHz */
+}
+
 static void dsi_te_cb(void *opaque)
 {
     BesDSI *s = opaque;
@@ -3299,7 +3319,7 @@ static void dsi_te_cb(void *opaque)
         s->status |= 0x800000;
         disp_update_irq(s->disp);
     }
-    timer_mod(s->te, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND / 60);
+    timer_mod(s->te, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + lcdc_frame_ns(s->disp));
 }
 
 /* --- LCDC --- */
@@ -3483,12 +3503,21 @@ static bool lcdc_video_active(BesDisplay *d)
     return false;
 }
 
+/* Video mode: frames follow each other at the panel's pace, however late a callback ran. */
+static void lcdc_video_arm(BesDisplay *d)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL), period = lcdc_frame_ns(d);
+
+    d->frame_due = d->frame_due <= now && d->frame_due + period > now ? d->frame_due + period : now + period;
+    timer_mod(d->video_timer, d->frame_due);
+}
+
 static void lcdc_video_cb(void *opaque)
 {
     BesDisplay *d = opaque;
     if (lcdc_video_active(d)) {
         lcdc_complete(d);
-        timer_mod(d->video_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND / 60);
+        lcdc_video_arm(d);
     }
 }
 
@@ -3517,7 +3546,7 @@ static void lcdc_write(void *opaque, hwaddr off, uint64_t value, unsigned size)
         }
     }
     if (lcdc_video_active(d) && !timer_pending(d->video_timer)) {
-        timer_mod(d->video_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND / 60);
+        lcdc_video_arm(d);
     }
     disp_update_irq(d);
 }
@@ -4173,6 +4202,7 @@ static void bes2003_init(MachineState *machine)
     regfile_range(s, "busmatrix0", 0x50306000, 0x44, 0x48);
     regfile_range(s, "busmatrix1", 0x50307000, 0x44, 0x48);
     s->display = display_new(gic_spi(s, 95), true);
+    s->display->aon = s->aon;
 
     {
         BesISPI *pmu = ispi_new(s, 0x40009000, 2, false);

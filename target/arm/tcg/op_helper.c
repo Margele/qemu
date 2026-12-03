@@ -565,7 +565,16 @@ void HELPER(wfe)(CPUARMState *env)
          * microseconds, a few cycles on hardware.  A halted vCPU needs two
          * thread wake-ups (main loop, then its own thread) to get going
          * again, so look at the event register for a moment first.
-         * Returning early is a spurious wake-up, which WFE permits.
+         *
+         * A kick (queued work, another vCPU's TLB flush or exclusive
+         * section) ends the look, but it is not an event and WFE must not
+         * complete because of it.  Guests depend on that: the dashboard
+         * firmware parks its secondary core in a single WFE, without a
+         * loop, until the primary core's first SEV.  The primary's
+         * TLBIALLIS in its start code kicks the secondary; let through
+         * there, it turns the MMU on before the primary has mapped its
+         * stack and never leaves the abort vector, and the primary waits
+         * for it for ever.
          */
         if (tcg_cflags_has(cs, CF_PARALLEL)) {
             int64_t until = get_clock() + WFE_POLL_NS;
@@ -574,11 +583,11 @@ void HELPER(wfe)(CPUARMState *env)
                     qatomic_xchg(&env->event_reg, 0)) {
                     return;
                 }
-                if (qatomic_read(&cs->exit_request) || cpu_has_work(cs)) {
+                if (cpu_has_work(cs)) {
                     return;
                 }
                 cpu_relax();
-            } while (get_clock() < until);
+            } while (!qatomic_read(&cs->exit_request) && get_clock() < until);
         }
         /*
          * Announce the wait, then look for an event once more (pairs with

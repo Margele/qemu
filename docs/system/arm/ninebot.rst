@@ -389,7 +389,12 @@ heavy monitor load.
 
 - ``SEV`` never waits for the BQL (the wake-up of a core that is halted in
   ``WFE`` is handed to the main loop), and ``WFE`` looks for an event for
-  30 microseconds before it halts the vCPU.
+  30 microseconds before it halts the vCPU.  A vCPU that is kicked during
+  that time (queued work, another core's TLB flush) stops looking and
+  halts; it does not complete the ``WFE``.  The firmware starts its second
+  A7 core from a single ``WFE`` without a loop, and a core let through
+  early turns the MMU on before its stack is mapped: the A7 side then
+  prints nothing and the AP resets the system after about 20 seconds.
 - With ``smp=``, every core has a window of 64 instructions from the start
   of each translation block that contains a ``SEV`` (every NuttX
   ``spin_unlock`` is one).  Inside its window a core is not parked by the

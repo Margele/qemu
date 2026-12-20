@@ -59,9 +59,15 @@ Hardware
 - Wi-Fi: a WSM radio behind TRANSQ.  Management and EAPOL frames go to an
   external station model.  Data frames are bridged to a QEMU netdev.
 - MIPI DSI with a virtual DCS panel, and LCDC scanout to an 854x480
-  graphic console.  The panel refreshes at the rate the firmware programs
-  (pixel clock divider and frame totals): 43 Hz with the firmware we
-  tested.
+  graphic console.  The panel follows the DSI PHY PLL, pixel clock
+  divider and frame totals.  A 1.048 frame-time multiplier matches
+  measurements on the vehicle (about 40.8 Hz with the stock settings).
+  At 97% lane utilization or higher, scanout continues but the model
+  blanks the panel.
+- The LCDC video layer reads planar I420 with separate pitches, scales
+  it to the programmed window and blends it with the graphics layer.
+  It models U/V and red/blue swaps, constant alpha and RGB color keying.
+  Color key behavior has not been verified on the physical panel.
 
 Memory map and boot
 ~~~~~~~~~~~~~~~~~~~

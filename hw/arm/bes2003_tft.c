@@ -332,6 +332,8 @@ typedef struct BesAnalog {
     qemu_irq gpadc_irq;
     QEMUTimer *gpadc_timer;
     uint64_t gpadc_conversions;
+    /* DSI PHY (chip select 2 of the PHY ISPI): the PLL divider word in effect, 0 = never written */
+    uint32_t dsi_pll;
 } BesAnalog;
 
 /*
@@ -403,6 +405,7 @@ static void analog_set(BesAnalog *a, uint32_t cs, uint32_t addr, uint32_t v)
 static void analog_reset(BesAnalog *a)
 {
     g_hash_table_remove_all(a->values);
+    a->dsi_pll = 0;
     analog_set(a, 0, 0, 0x2030); /* chip identity */
 }
 
@@ -431,6 +434,20 @@ static uint32_t analog_xfer(BesAnalog *a, uint32_t value, uint32_t cs_reg)
         analog_set(a, cs, addr, data);
         if (a->gpadc_timer && cs == 0 && addr == GPADC_START && (data & 0x30)) {
             timer_mod(a->gpadc_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000000);
+        }
+    }
+    if (a->phy && cs == 2 && (addr == 0x0F || addr == 0x10 || addr == 0x1A) &&
+        !(analog_get(a, 2, 0x1A) & 0x1000)) {
+        /*
+         * DSI PHY PLL: fractional-N, VCO = crystal x the 8.24 word in registers 0x0F (low) and
+         * 0x10 (high).  The AP's pmu_open writes it before the PLL runs; its run-time retune
+         * (dsi_pll_config) holds the word with register 0x1A bit 12 while it writes the two halves.
+         */
+        uint32_t word = analog_get(a, 2, 0x10) << 16 | analog_get(a, 2, 0x0F);
+        if (word != a->dsi_pll) {
+            a->dsi_pll = word;
+            fprintf(stderr, "[bes] DSI PLL word 0x%08x: VCO %.1f MHz, %.1f Mbit/s a lane, pixel clock %.2f MHz / divider\n",
+                    word, 24.0 * word / (1 << 24), 24.0 * word / (1 << 24) / 15, 24.0 * word / (1 << 24) / 20);
         }
     }
     if (cs == 3) {
@@ -3142,6 +3159,8 @@ struct BesDisplay {
     BesDSI dsi;
     QEMUTimer *scan_timer, *video_timer;
     BesRegFile *aon;         /* AONCMU: MIPI_CLK holds the pixel clock divider */
+    BesAnalog *phy;          /* PHY register file: the DSI PLL divider word */
+    bool link_overrun;       /* the pixel stream does not fit the DSI lanes: the panel shows nothing */
     int64_t frame_due;       /* when the video-mode frame in flight completes */
     bool scan_pending;
     QemuConsole *con;
@@ -3295,21 +3314,62 @@ static const MemoryRegionOps dsi_ops = {
 };
 
 /*
- * Panel refresh period.  The panel runs in DSI video mode off the LCDC pixel clock: the firmware
- * (hal_cmu_dsi_set_pixel_clock) divides 225 MHz -- the 900 MHz DSI PLL / 4 -- by AONCMU MIPI_CLK
- * [8:4] + 2 and enables it with bits 0 and 2, and a frame is htotal x vtotal pixel clocks
- * (LCDC 0x114 [11:0] and [27:16], from the panel's porch table).  Stock 3.0.6.5 asks for 20 MHz:
- * 225 / 11 = 20.45 MHz and 533 x 893 clocks a frame, 43 Hz.  60 Hz until the firmware has set both.
+ * Panel refresh period.  The panel runs in DSI video mode off the LCDC pixel clock.  Pixel clock and
+ * DSI lane clock both come from the PLL in the DSI PHY: VCO = crystal x the 8.24 divider word (the
+ * AP's pmu_open writes 187.5 for the 24 MHz crystal: 4500 MHz).  A lane carries VCO / 15 bits a
+ * second (300 Mbit/s, what hal_dsi_init reports), and the pixel clock is VCO / 20 (the 225 MHz of
+ * hal_cmu_dsi_set_pixel_clock: "900 MHz / 4") divided by AONCMU MIPI_CLK[8:4] + 2, enabled with
+ * bits 0 and 2.  Stock 3.0.6.5 asks for 20 MHz: 225 / 11 = 20.45 MHz.
+ *
+ * A frame is htotal x vtotal pixel clocks by the registers (LCDC 0x114 [11:0] and [27:16], from the
+ * panel's porch table: 533 x 893), which would be 42.97 Hz.  The vehicle refreshes 40.8 times a
+ * second, and 45.2 / 50.2 with the divider at 10 / 9 where the registers give 47.27 / 52.52: a
+ * frame takes 4.8 % longer than the registers say, at every pixel clock tried (measured 2026-12-03
+ * with the frame-done interrupt count).  Where the extra time goes is not known; the frame is
+ * stretched by that factor.  60 Hz until the firmware has set both.
  */
+#define DSI_CRYSTAL_HZ 24000000ULL
+#define DSI_PLL_STOCK 0xBB800000u
+#define PANEL_STRETCH_PERMILLE 1048
+
+static uint64_t dsi_vco_hz(BesDisplay *d)
+{
+    uint32_t word = d->phy && d->phy->dsi_pll ? d->phy->dsi_pll : DSI_PLL_STOCK;
+
+    return (DSI_CRYSTAL_HZ * word) >> 24;
+}
+
 static int64_t lcdc_frame_ns(BesDisplay *d)
 {
     uint32_t total = d->v[0x114 >> 2], ht = total & 0xFFF, vt = (total >> 16) & 0xFFF;
     uint32_t clk = d->aon ? d->aon->v[0x9C >> 2] : 0;
+    uint64_t pixel_hz = dsi_vco_hz(d) / 20 / (((clk >> 4) & 0x1F) + 2);
 
-    if (ht < 64 || vt < 64 || (clk & 5) != 5) {
+    if (ht < 64 || vt < 64 || (clk & 5) != 5 || !pixel_hz) {
         return NANOSECONDS_PER_SECOND / 60;
     }
-    return (int64_t)ht * vt * (((clk >> 4) & 0x1F) + 2) * 40 / 9;     /* clocks x divider / 225 MHz */
+    return (uint64_t)ht * vt * PANEL_STRETCH_PERMILLE / 1000 * NANOSECONDS_PER_SECOND / pixel_hz;
+}
+
+/*
+ * In video mode the lanes have to carry a line's pixels within the line.  The pixel stream is
+ * pixel clock x bits a pixel, the link lanes x VCO / 15: both scale with the PLL, so only the pixel
+ * clock divider decides how full the link is (2 lanes, 24 bits: 9 / divider).  On the vehicle 90 %
+ * (divider 10) shows a clean picture, 100 % (divider 9) squeezes it to half width with two frames
+ * side by side and 112 % (divider 8) gives a black screen, while the LCDC goes on counting frames
+ * and the DSI host flags no FIFO error.  Modelled: from 97 % on the panel shows nothing.
+ */
+static bool dsi_link_overrun(BesDisplay *d)
+{
+    uint32_t clk = d->aon ? d->aon->v[0x9C >> 2] : 0;
+    unsigned divider = ((clk >> 4) & 0x1F) + 2;
+    unsigned lanes = (d->dsi.v[0] & 1) ? 2 : 1;
+    unsigned bits = (d->dsi.v[0x0C >> 2] & 0x3F) == 0x0E ? 16 : 24;
+
+    if ((clk & 5) != 5 || !(d->dsi.v[0] & 0x800)) {
+        return false;                       /* pixel clock off, or the DSI host is not in video mode */
+    }
+    return bits * 15 * 100 >= 97 * 20 * divider * lanes;
 }
 
 static void dsi_te_cb(void *opaque)
@@ -3382,6 +3442,109 @@ static void lcdc_present(BesDisplay *d)
     dpy_gfx_update_full(d->con);
 }
 
+/*
+ * The video (DMA) layer showing planar I420 over the graphics layer.
+ *
+ * The controller is of the Marvell/Armada kind: registers as in Linux' armada_overlay.c and the
+ * vendor's public reg_lcdc.h.  Planes 0xC0 / 0xC4 / 0xC8, pitches 0xE0 [15:0] and 0xE4
+ * (U low half, V high half).  Mix (0x194), per pixel: output = graphics x alpha + video x (1 - alpha).
+ *   0x194 [17:16] where alpha comes from: 1 the graphics pixel (255 for a format without alpha),
+ *         2 the constant in [15:8], 0 the video pixel (opaque here: the video shows)
+ *   0x194 [26:24] colour key mode (3 = RGB), 0x84 bit 19 the key applies to the graphics layer:
+ *         a graphics pixel inside 0x130 / 0x134 / 0x138 [31:24] max .. [23:16] min (R / G / B) is
+ *         replaced by [15:8] and gets the alpha in [7:0]
+ * Seen on the vehicle (photo, 2026-12-19): format 7, a constant alpha of 0 shows the video, and the
+ * colours of ctrl 0x70B (YUV2RGB, SWAPUV) are off.  The graphics layer runs without SWAPRB on
+ * B, G, R bytes, so the path behind the mixer crosses R and B; a converted video pixel is R, G, B
+ * and needs SWAPRB (bit 4) to come out right.  The colour key itself has NOT been seen on a vehicle.
+ */
+static void lcdc_video_layer(BesDisplay *d, unsigned width, unsigned height)
+{
+    uint32_t cfg = LV(0x190), mix = LV(0x194), sz = LV(0xEC), zoom = LV(0xF0), pos = LV(0xE8);
+    unsigned w = sz & 0xFFF, h = (sz >> 16) & 0xFFF;
+    unsigned zw = zoom & 0xFFF, zh = (zoom >> 16) & 0xFFF;
+    unsigned px = pos & 0xFFF, py = (pos >> 16) & 0xFFF;
+    unsigned pitch[3] = { LV(0xE0) & 0xFFFF, LV(0xE4) & 0xFFFF, LV(0xE4) >> 16 };
+    unsigned rows[3] = { h, (h + 1) / 2, (h + 1) / 2 };
+    uint32_t addr[3] = { LV(0xC0), LV(0xC4), LV(0xC8) };
+    uint8_t *plane[3];
+    size_t len = 0;
+
+    if (!w || !h) {
+        return;
+    }
+    if (!(cfg & 2) || w > 2048 || h > 2048 || pitch[0] < w || pitch[1] < (w + 1) / 2 || pitch[2] < (w + 1) / 2) {
+        bes_unknown("LCDC-video-layer", cfg, false, w, pitch[0]);
+        return;
+    }
+    if (!zw || !zh) {
+        zw = w;
+        zh = h;
+    }
+    for (int i = 0; i < 3; i++) {
+        len += (size_t)pitch[i] * rows[i];
+    }
+    if (d->fbbuf_len < len) {
+        d->fbbuf = g_realloc(d->fbbuf, len);
+        d->fbbuf_len = len;
+    }
+    len = 0;
+    for (int i = 0; i < 3; i++) {
+        plane[i] = d->fbbuf + len;
+        address_space_read(&address_space_memory, addr[i], MEMTXATTRS_UNSPECIFIED, plane[i],
+                           (size_t)pitch[i] * rows[i]);
+        len += (size_t)pitch[i] * rows[i];
+    }
+    if (cfg & 8) {                                      /* SWAPUV */
+        uint8_t *t = plane[1];
+        unsigned p = pitch[1];
+        plane[1] = plane[2];
+        plane[2] = t;
+        pitch[1] = pitch[2];
+        pitch[2] = p;
+    }
+    bool key = ((mix >> 24) & 7) == 3 && (LV(0x84) & (1u << 19));
+    unsigned source = (mix >> 16) & 3, constant = (mix >> 8) & 255;
+    uint32_t k[3] = { LV(0x130), LV(0x134), LV(0x138) };
+
+    for (unsigned y = 0; y < zh && py + y < height; y++) {
+        unsigned sy = y * h / zh;
+        const uint8_t *ly = plane[0] + (size_t)sy * pitch[0];
+        const uint8_t *lu = plane[1] + (size_t)(sy / 2) * pitch[1];
+        const uint8_t *lv = plane[2] + (size_t)(sy / 2) * pitch[2];
+        for (unsigned x = 0; x < zw && px + x < width; x++) {
+            uint32_t *dst = &d->panel[(py + y) * width + px + x];
+            int g[3] = { (*dst >> 16) & 255, (*dst >> 8) & 255, *dst & 255 };
+            int a = source == 2 ? (int)constant : source == 1 ? 255 : 0;
+            if (key && g[0] >= (int)((k[0] >> 16) & 255) && g[0] <= (int)(k[0] >> 24)
+                && g[1] >= (int)((k[1] >> 16) & 255) && g[1] <= (int)(k[1] >> 24)
+                && g[2] >= (int)((k[2] >> 16) & 255) && g[2] <= (int)(k[2] >> 24)) {
+                for (int i = 0; i < 3; i++) {
+                    g[i] = (k[i] >> 8) & 255;
+                }
+                a = k[0] & 255;
+            }
+            if (a == 255) {
+                continue;
+            }
+            unsigned sx = x * w / zw;
+            int c = 298 * (ly[sx] - 16), u = lu[sx / 2] - 128, v = lv[sx / 2] - 128;   /* BT.601 */
+            int r = MIN(255, MAX(0, (c + 409 * v + 128) >> 8));
+            int gr = MIN(255, MAX(0, (c - 100 * u - 208 * v + 128) >> 8));
+            int b = MIN(255, MAX(0, (c + 516 * u + 128) >> 8));
+            if (!(cfg & 16)) {                          /* without SWAPRB: crossed, see above */
+                int t = r;
+                r = b;
+                b = t;
+            }
+            r = (g[0] * a + r * (255 - a)) / 255;
+            gr = (g[1] * a + gr * (255 - a)) / 255;
+            b = (g[2] * a + b * (255 - a)) / 255;
+            *dst = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)gr << 8) | (uint32_t)b;
+        }
+    }
+}
+
 static void lcdc_scanout(BesDisplay *d)
 {
     uint32_t dims = LV(0x118);
@@ -3413,6 +3576,9 @@ static void lcdc_scanout(BesDisplay *d)
         }
         unsigned fmt = (cfg >> 8) & 15;
         bool swap = cfg & 16;
+        if (lid == 1 && fmt == 7) {
+            continue;                                   /* after the graphics layer, below */
+        }
         uint32_t sz = LV(lcdc_layers[lid].size);
         unsigned w = sz & 0xFFF, h = (sz >> 16) & 0xFFF;
         unsigned stride = LV(lcdc_layers[lid].pitch) & 0xFFFF;
@@ -3469,7 +3635,24 @@ static void lcdc_scanout(BesDisplay *d)
         }
         any = true;
     }
+    if ((LV(0x190) & 1) && ((LV(0x190) >> 8) & 15) == 7) {
+        lcdc_video_layer(d, width, height);
+        any = true;
+    }
     if (any) {
+        bool overrun = (LV(0x188) & 16) && dsi_link_overrun(d);
+
+        if (overrun != d->link_overrun) {
+            d->link_overrun = overrun;
+            fprintf(stderr, "[bes] DSI link %s (pixel clock divider %u)\n",
+                    overrun ? "overrun: the panel shows nothing" : "carries the pixel stream again",
+                    ((d->aon->v[0x9C >> 2] >> 4) & 0x1F) + 2);
+        }
+        if (overrun) {
+            for (unsigned i = 0; i < width * height; i++) {
+                d->panel[i] = 0xFF000000u;
+            }
+        }
         d->frames++;
         lcdc_present(d);
     }
@@ -4209,7 +4392,7 @@ static void bes2003_init(MachineState *machine)
         pmu->analog.gpadc_irq = ap_irq(s, 60);
         pmu->analog.gpadc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, gpadc_done_cb, &pmu->analog);
     }
-    ispi_new(s, 0x4000A000, 0, true);
+    s->display->phy = &ispi_new(s, 0x4000A000, 0, true)->analog;
 
     /* Timers: 32 kHz system timer and 6 MHz fast timer, AP and A7 copies. */
     {

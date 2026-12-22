@@ -230,13 +230,19 @@ Example
 A GD32F460-class Cortex-M4 running the original application image (build id
 ``VCU_..._GD32F460``).  NVIC, SysTick, the FPU and exception handling come
 from the armv7m container.  The other modelled peripherals are RCU, PMU/DAC
-handshakes, EXTI, GPIO (unconnected inputs read high), the USART/UART bank,
-ADC, general timers with timer-driven DMA, DMA0/DMA1, both CAN controllers
+handshakes, EXTI, the free watchdog, the RTC calendar and wake-up timer,
+GPIO (unconnected inputs read high), the USART/UART bank, ADC, general timers with timer-driven DMA, DMA0/DMA1, both CAN controllers
 (bxCAN-style mailboxes, filters and RX FIFOs), a GD25Q128 serial NOR, and an
 LSM6DSL-compatible IMU (stationary unless overridden on the control
 channel).  Main flash is also mapped at address 0, as with BOOT0 = 0.  The
 firmware programs SysTick for a 240 MHz core clock.  The machine runs at
 wall-clock rate.
+
+With the vehicle switched off the firmware goes to sleep after about 12 s:
+it stops SysTick and waits in WFI.  The RTC wake-up timer (EXTI line 22)
+wakes it once a second to feed the watchdog.  A falling edge on PD2, or on
+the receive pin of USART2 or USART5, ends the sleep; the bytes that arrive
+while such a pin is an EXTI input are lost, as on the board.
 
 Boot
 ~~~~

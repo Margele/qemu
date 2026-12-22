@@ -56,6 +56,8 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
+#include "qemu/bcd.h"
+#include "qemu/cutils.h"
 #include "qemu/error-report.h"
 #include "qemu/units.h"
 #include "qemu/main-loop.h"
@@ -484,6 +486,7 @@ static GdUart g_uart[GD_NUART];
 static void ctl_key_event(uint16_t word);
 
 static uint32_t gd_pclk_hz(bool apb2);
+static bool uart_rx_pin_asleep(unsigned index);
 
 static int64_t uart_byte_ns(GdUart *u)
 {
@@ -671,7 +674,11 @@ static int uart_can_receive(void *opaque)
 
 static void uart_receive(void *opaque, const uint8_t *buf, int size)
 {
-    uart_inject(opaque, buf, size);
+    GdUart *u = opaque;
+    if (size > 0 && uart_rx_pin_asleep(u->index)) {
+        return;             /* the start bit was an EXTI edge, the byte itself is lost */
+    }
+    uart_inject(u, buf, size);
 }
 
 static void uart_reset(GdUart *u)
@@ -1281,6 +1288,9 @@ typedef struct GdGpio {
 
 static GdGpio g_gpio;
 
+static void exti_pin_edge(unsigned port, unsigned pin, bool rising);
+static bool exti_pin_selected(unsigned port, unsigned pin);
+
 #define GP(port, reg) PV(&g_gpio.p, (port) * 0x400 + (reg))
 
 static uint32_t gpio_rd(GdPage *p, hwaddr a)
@@ -1333,11 +1343,31 @@ static void gpio_set_pin(unsigned port, unsigned pin, bool high)
     if (port >= GD_NPORT || pin >= 16) {
         return;
     }
+    bool was = g_gpio.input[port] >> pin & 1;
     if (high) {
         g_gpio.input[port] |= 1u << pin;
     } else {
         g_gpio.input[port] &= ~(1u << pin);
     }
+    if (was != high) {
+        exti_pin_edge(port, pin, high);
+    }
+}
+
+/* Before it sleeps the firmware takes the receive pins of the cloud box (USART2, PB11) and the TFT
+ * (USART5, PC7) away from the USART and makes them EXTI inputs: traffic then wakes it by the falling
+ * edge of the start bit, and what arrives until the pin is switched back is not received. */
+static bool uart_rx_pin_asleep(unsigned index)
+{
+    static const struct { uint8_t uart, port, pin; } rx[] = { { 2, 1, 11 }, { 5, 2, 7 } };
+    for (unsigned i = 0; i < ARRAY_SIZE(rx); i++) {
+        if (rx[i].uart == index && ((GP(rx[i].port, 0) >> (2 * rx[i].pin)) & 3) == 0 &&
+            exti_pin_selected(rx[i].port, rx[i].pin)) {
+            exti_pin_edge(rx[i].port, rx[i].pin, false);
+            return true;
+        }
+    }
+    return false;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1358,6 +1388,8 @@ static void rcu_wr(GdPage *p, hwaddr a, uint32_t value)
         }
     } else if (a == 8) {
         value = (value & ~0xCu) | ((value & 3) << 2);
+    } else if (a == 0x70 || a == 0x74) {        /* LXTAL / IRC32K: stable as soon as enabled */
+        value = (value & ~2u) | ((value & 1) << 1);
     }
     PV(p, a) = value;
 }
@@ -1415,6 +1447,47 @@ static void pmu_wr(GdPage *p, hwaddr a, uint32_t value)
 /* ------------------------------------------------------------------ */
 static GdPage g_syscfg;
 
+#define EXTI_INTEN  0xC00
+#define EXTI_RTEN   0xC08
+#define EXTI_FTEN   0xC0C
+#define EXTI_SWIEV  0xC10
+#define EXTI_PD     0xC14
+#define EXTI_RTC_WAKEUP 22
+
+/* Lines 0..15 are GPIO pins, 22 is the RTC wake-up timer; the other internal lines have no source here. */
+static void exti_update(void)
+{
+    static const struct { uint32_t lines; uint8_t irq; } group[] = {
+        { 1u << 0, 6 }, { 1u << 1, 7 }, { 1u << 2, 8 }, { 1u << 3, 9 }, { 1u << 4, 10 },
+        { 0x3E0, 23 }, { 0xFC00, 40 }, { 1u << EXTI_RTC_WAKEUP, 3 },
+    };
+    uint32_t active = PV(&g_syscfg, EXTI_PD) & PV(&g_syscfg, EXTI_INTEN);
+    for (unsigned i = 0; i < ARRAY_SIZE(group); i++) {
+        qemu_set_irq(gd_irq(group[i].irq), (active & group[i].lines) != 0);
+    }
+}
+
+static void exti_edge(unsigned line, bool rising)
+{
+    if (PV(&g_syscfg, rising ? EXTI_RTEN : EXTI_FTEN) & (1u << line)) {
+        PV(&g_syscfg, EXTI_PD) |= 1u << line;
+        exti_update();
+    }
+}
+
+/* SYSCFG_EXTISS0..3 (0x808..0x814): which port drives EXTI line <pin>. */
+static bool exti_pin_selected(unsigned port, unsigned pin)
+{
+    return ((PV(&g_syscfg, 0x808 + (pin & ~3u)) >> (4 * (pin & 3))) & 15) == port;
+}
+
+static void exti_pin_edge(unsigned port, unsigned pin, bool rising)
+{
+    if (g_syscfg.v && exti_pin_selected(port, pin)) {   /* pd2=<bool> is set before the pages exist */
+        exti_edge(pin, rising);
+    }
+}
+
 static void spi3_data_write(uint32_t value)
 {
     PV(&g_syscfg, 0x40C) = nor_exchange(&g_nor, value & 0xFF);
@@ -1441,10 +1514,19 @@ static void syscfg_wr(GdPage *p, hwaddr a, uint32_t value)
 {
     if (a == 0x40C) {
         spi3_data_write(value);
-    } else if (a == 0xC14) {
+    } else if (a == EXTI_PD) {
         PV(p, a) &= ~value;
+        PV(p, EXTI_SWIEV) &= ~value;
+        exti_update();
+    } else if (a == EXTI_SWIEV) {
+        PV(p, EXTI_PD) |= value & ~PV(p, a) & PV(p, EXTI_INTEN);
+        PV(p, a) = value;
+        exti_update();
     } else {
         PV(p, a) = value;
+        if (a == EXTI_INTEN) {
+            exti_update();
+        }
     }
 }
 
@@ -1454,6 +1536,135 @@ static void syscfg_reset(void)
     PV(&g_syscfg, 0x408) = 2;
     PV(&g_syscfg, 0x410) = 7;
     PV(&g_syscfg, 0x420) = 2;
+    exti_update();
+}
+
+/* ------------------------------------------------------------------ */
+/* RTC (0x40002800): calendar and wake-up timer.                        */
+/* The 0115 firmware sleeps in WFI with SysTick off and lets the        */
+/* wake-up timer (1 Hz, EXTI line 22) wake it to feed the FWDGT.        */
+/* Backup domain: a system reset leaves it alone.  Not modelled: the    */
+/* write protection key, alarms, sub-seconds, tamper, calibration.      */
+/* ------------------------------------------------------------------ */
+#define RTC_TIME    0x00
+#define RTC_DATE    0x04
+#define RTC_CTL     0x08        /* 2..0 WTCS, 10 WTEN, 14 WTIE */
+#define RTC_STAT    0x0C        /* 2 WTWF, 5 RSYNF, 6 INITF, 7 INITM, 10 WTF */
+#define RTC_PSC     0x10
+#define RTC_WUT     0x14
+#define RTC_CTL_WTEN   (1u << 10)
+#define RTC_CTL_WTIE   (1u << 14)
+#define RTC_STAT_READY 0x27u    /* ALRM0WF, ALRM1WF, WTWF, RSYNF: this model has no write latency */
+#define RTC_STAT_INITF (1u << 6)
+#define RTC_STAT_INITM (1u << 7)
+#define RTC_STAT_WTF   (1u << 10)
+#define RTC_STAT_FLAGS 0x3F00u  /* alarm, wake-up, timestamp and tamper flags: cleared by writing 0 */
+
+typedef struct GdRtc {
+    GdPage p;
+    QEMUTimer *wakeup;
+    int64_t wakeup_due;
+    int64_t clock_at;           /* virtual time up to which TIME / DATE have been advanced */
+} GdRtc;
+
+static GdRtc g_rtc;
+
+static uint32_t rtc_clock_hz(void)
+{
+    return ((PV(&g_rcu, 0x70) >> 8) & 3) == 1 ? 32768 : 32000;      /* RCU_BDCTL RTCSRC: LXTAL, else IRC32K */
+}
+
+static int64_t rtc_second_ns(void)
+{
+    uint32_t psc = PV(&g_rtc.p, RTC_PSC);
+    uint64_t ticks = (uint64_t)(((psc >> 16) & 0x7F) + 1) * ((psc & 0x7FFF) + 1);
+    return muldiv64(ticks, NANOSECONDS_PER_SECOND, rtc_clock_hz());
+}
+
+static void rtc_advance(void)
+{
+    GdPage *p = &g_rtc.p;
+    int64_t second = rtc_second_ns(), n = (gd_now_ns() - g_rtc.clock_at) / second;
+    if (n <= 0) {
+        return;
+    }
+    g_rtc.clock_at += n * second;
+    uint32_t t = PV(p, RTC_TIME), d = PV(p, RTC_DATE);
+    struct tm tm = {
+        .tm_sec = from_bcd(t & 0x7F), .tm_min = from_bcd((t >> 8) & 0x7F), .tm_hour = from_bcd((t >> 16) & 0x3F),
+        .tm_mday = MAX(1, from_bcd(d & 0x3F)), .tm_mon = MAX(1, from_bcd((d >> 8) & 0x1F)) - 1,
+        .tm_year = 100 + from_bcd((d >> 16) & 0xFF),
+    };
+    time_t now = mktimegm(&tm) + n;
+    gmtime_r(&now, &tm);
+    PV(p, RTC_TIME) = to_bcd(tm.tm_sec) | to_bcd(tm.tm_min) << 8 | to_bcd(tm.tm_hour) << 16;
+    PV(p, RTC_DATE) = to_bcd(tm.tm_mday) | to_bcd(tm.tm_mon + 1) << 8 | (tm.tm_wday ? tm.tm_wday : 7) << 13 |
+                      to_bcd(tm.tm_year % 100) << 16;
+}
+
+static int64_t rtc_wakeup_period_ns(void)
+{
+    uint32_t select = PV(&g_rtc.p, RTC_CTL) & 7;
+    uint64_t n = (PV(&g_rtc.p, RTC_WUT) & 0xFFFF) + 1;
+    if (select >= 4) {
+        return (n + (select >= 6 ? 0x10000 : 0)) * rtc_second_ns();
+    }
+    return muldiv64(n * (16u >> select), NANOSECONDS_PER_SECOND, rtc_clock_hz());
+}
+
+static void rtc_wakeup_cb(void *opaque)
+{
+    GdPage *p = &g_rtc.p;
+    bool was = PV(p, RTC_STAT) & RTC_STAT_WTF;
+    PV(p, RTC_STAT) |= RTC_STAT_WTF;
+    if (!was && (PV(p, RTC_CTL) & RTC_CTL_WTIE)) {
+        exti_edge(EXTI_RTC_WAKEUP, true);
+    }
+    g_rtc.wakeup_due += rtc_wakeup_period_ns();
+    timer_mod_ns(g_rtc.wakeup, g_rtc.wakeup_due);
+}
+
+static uint32_t rtc_rd(GdPage *p, hwaddr a)
+{
+    if ((a == RTC_TIME || a == RTC_DATE) && !(PV(p, RTC_STAT) & RTC_STAT_INITF)) {
+        rtc_advance();
+    }
+    return PV(p, a);
+}
+
+static void rtc_wr(GdPage *p, hwaddr a, uint32_t value)
+{
+    uint32_t old = PV(p, a);
+    if (a == RTC_STAT) {
+        bool init = value & RTC_STAT_INITM;
+        if (init && !(old & RTC_STAT_INITF)) {
+            rtc_advance();
+        } else if (!init && (old & RTC_STAT_INITF)) {
+            g_rtc.clock_at = gd_now_ns();           /* the calendar starts from what was written */
+        }
+        PV(p, a) = RTC_STAT_READY | (init ? RTC_STAT_INITM | RTC_STAT_INITF : 0) | (old & value & RTC_STAT_FLAGS);
+        return;
+    }
+    if (a == RTC_PSC) {
+        rtc_advance();
+    }
+    PV(p, a) = value;
+    if (a == RTC_CTL && ((old ^ value) & RTC_CTL_WTEN)) {
+        if (value & RTC_CTL_WTEN) {
+            g_rtc.wakeup_due = gd_now_ns() + rtc_wakeup_period_ns();
+            timer_mod_ns(g_rtc.wakeup, g_rtc.wakeup_due);
+        } else {
+            timer_del(g_rtc.wakeup);
+        }
+    }
+}
+
+static void rtc_power_on(void)
+{
+    PV(&g_rtc.p, RTC_DATE) = 0x2101;
+    PV(&g_rtc.p, RTC_STAT) = RTC_STAT_READY;
+    PV(&g_rtc.p, RTC_PSC) = 0x7F00FF;
+    PV(&g_rtc.p, RTC_WUT) = 0xFFFF;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2175,6 +2386,11 @@ static void gd32_dis_init(MachineState *machine)
     for (unsigned i = 0; i < ARRAY_SIZE(syscfg_offs); i++) {
         page_allow(&g_syscfg, syscfg_offs[i], syscfg_offs[i] + 4);
     }
+
+    page_init(&g_rtc.p, sysmem, "GD32 RTC", 0x40002800, 0x400, rtc_rd, rtc_wr);
+    page_allow(&g_rtc.p, 0, 0xA0);
+    g_rtc.wakeup = timer_new_ns(QEMU_CLOCK_VIRTUAL, rtc_wakeup_cb, s);
+    rtc_power_on();
 
     page_init(&g_wdgspi.p, sysmem, "GD32 FWDGT/SPI1/SPI2", 0x40003000, 0x1000, wdgspi_rd, wdgspi_wr);
     page_allow(&g_wdgspi.p, 0, 0x14);

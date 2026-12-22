@@ -1970,6 +1970,7 @@ struct GD32DisState {
     bool pacer;
     QemuThread pacer_thread;
     uint64_t folds;
+    bool fold_queued;
     MemoryRegion idlewatch;
     uint8_t *idle_word;
 
@@ -2142,26 +2143,46 @@ static void ctl_receive(void *opaque, const uint8_t *buf, int size)
  * over that RAM word runs the check in the vCPU thread on each iteration;
  * the firmware image and RAM contents are untouched.  "-M idle-fold=off"
  * removes the window.
+ *
+ * The read only asks for the halt; the vCPU thread sets it between two
+ * cpu_exec() calls, after checking again.  Set from inside the read, an
+ * interrupt arriving before cpu_exec() returned was taken with halted
+ * still set: the handler never ran on, nothing of its priority could wake
+ * the core, and the watchdog reset the machine.
  */
-static void idle_try_fold(GD32DisState *s, CPUState *cs)
+static bool idle_may_fold(GD32DisState *s, CPUState *cs)
 {
     CPUARMState *env = cpu_env(cs);
     uint8_t name[4];
     if (env->v7m.exception != 0 || env->v7m.basepri[M_REG_NS] ||
         env->v7m.primask[M_REG_NS] || env->v7m.faultmask[M_REG_NS]) {
-        return;     /* handler mode or inside a critical section */
+        return false;   /* handler mode or inside a critical section */
     }
     if (cpu_has_work(cs) || gd_peek32(FW0115_READY_PRIO0) > 1) {
-        return;
+        return false;
     }
     cpu_physical_memory_read(gd_peek32(FW0115_CURRENT_TCB) + 52, name, 4);
-    if (memcmp(name, "IDLE", 4)) {
-        return;
-    }
-    cs->halted = 1;     /* resumes at the same instruction stream on any interrupt */
-    cpu_exit(cs);
-    s->folds++;
+    return !memcmp(name, "IDLE", 4) && ldl_le_p(s->idle_word) == 0;
 }
+
+static void idle_fold_work(CPUState *cs, run_on_cpu_data data)
+{
+    GD32DisState *s = data.host_ptr;
+    s->fold_queued = false;
+    if (idle_may_fold(s, cs)) {
+        cs->halted = 1;     /* resumes at the same instruction stream on any interrupt */
+        s->folds++;
+    }
+}
+
+static void idle_try_fold(GD32DisState *s, CPUState *cs)
+{
+    if (!s->fold_queued && idle_may_fold(s, cs)) {
+        s->fold_queued = true;
+        async_run_on_cpu(cs, idle_fold_work, RUN_ON_CPU_HOST_PTR(s));
+    }
+}
+
 
 static uint64_t idlewatch_read(void *opaque, hwaddr off, unsigned size)
 {

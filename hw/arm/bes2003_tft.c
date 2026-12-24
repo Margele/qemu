@@ -862,7 +862,8 @@ static void nor_finish(BesNOR *n)
         if (n->ndata > 1) {
             n->status[1] = d[1];
         }
-    } else if ((cmd == 2 || cmd == 0x20 || cmd == 0xD8 || cmd == 0xC7 || cmd == 0x60)
+    } else if ((cmd == 2 || cmd == 0x20 || cmd == 0x52 || cmd == 0xD8 ||
+                cmd == 0xC7 || cmd == 0x60)
                && (n->status[0] & 2)) {
         if (cmd == 0xC7 || cmd == 0x60) {
             memset(n->image, 0xFF, 16 * MiB);
@@ -876,7 +877,7 @@ static void nor_finish(BesNOR *n)
                 }
                 nor_commit(n, page, 256);
             } else {
-                uint32_t sz = cmd == 0x20 ? 4096 : 65536;
+                uint32_t sz = cmd == 0x20 ? 4 * KiB : cmd == 0x52 ? 32 * KiB : 64 * KiB;
                 addr &= ~(sz - 1);
                 memset(n->image + addr, 0xFF, sz);
                 nor_commit(n, addr, sz);
@@ -1138,7 +1139,8 @@ static void norctl_execute(BesNorCtl *c, uint32_t value)
     }
     nor_select(&c->nor, true);
     nor_exchange(&c->nor, op);
-    bool addr_op = op == 3 || op == 0xB || op == 2 || op == 0x20 || op == 0xD8;
+    bool addr_op = op == 3 || op == 0xB || op == 2 || op == 0x20 ||
+                   op == 0x52 || op == 0xD8;
     if (ext) {
         if (addr_op && (int)nsent >= c->address_bytes) {
             uint32_t a = 0;
